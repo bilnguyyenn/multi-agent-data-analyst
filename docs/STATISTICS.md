@@ -73,8 +73,11 @@ mean difference, and small-sample-corrected Hedges' g.
 }
 ```
 
-Produces Pearson's chi-square test and Cramer's V. The evidence includes a warning
-when expected cell counts make the chi-square approximation unreliable.
+Produces Pearson's chi-square test and Cramer's V. Counts must be whole numbers;
+rates or percentages are rejected. For a 2x2 table the p-value uses Yates'
+continuity correction, while Cramer's V uses the uncorrected statistic so that the
+effect size is not understated. The evidence includes a warning when expected cell
+counts make the chi-square approximation unreliable.
 
 ### Stratified proportion adjustment
 
@@ -109,9 +112,23 @@ computes the crude and adjusted risk differences, a direct-standardization inter
 the Mantel-Haenszel common odds ratio, and a Cochran-Mantel-Haenszel test.
 
 The adjusted-rate variance uses a binomial normal approximation conditional on the
-chosen reference weights. It does not include uncertainty from estimating pooled
+chosen reference weights. That approximation gives zero width to a stratum with no
+events, or with only events, so such groups use weighted Wilson limits (MOVER)
+instead and carry a warning. Neither method includes uncertainty from estimating pooled
 weights, clustering, repeated observations, or an estimated confounder model; the
 validator must surface those design limitations when relevant.
+
+## Several tests in one analysis
+
+When an analysis reports more than one distinct test, each p-value also gets a
+Holm step-down adjustment, which controls the chance of any false positive across
+the family. The raw p-value and its `significant` flag are unchanged; the evidence
+adds `adjusted_p_value`, `significant_adjusted`, and `family_size`, and a warning
+when a result is significant only before correction. The same test repeated by two
+tasks counts once.
+
+The family is what this one analysis reported. Comparisons that were tried but not
+reported, or run in another analysis, are not known to the engine.
 
 ## Evidence and failure behavior
 
@@ -135,8 +152,7 @@ answer, and supplied to the validator.
 - Sufficient statistics cannot verify independence, data provenance, distribution
   shape, or whether the executor chose the correct denominator and analysis grain;
   those remain validator responsibilities.
-- This increment does not yet implement multiple-comparison correction, power
-  analysis, equivalence testing, regression adjustment, continuous-confounder
+- This increment does not yet implement power analysis, equivalence testing, regression adjustment, continuous-confounder
   adjustment, or causal identification.
 
 The published 0.86 scorecard predates this feature. Re-run the live benchmark before

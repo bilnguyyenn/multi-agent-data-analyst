@@ -45,9 +45,10 @@ that its extra agents actually improve the result. The repository therefore
 includes the application, a reproducible evaluation harness, ablation results,
 and the raw runs behind the published metrics.
 
-The browser interface streams the task graph while it runs. It also shows data
-quality findings, statistical evidence, model evaluation results, reviewer
-decisions, and unresolved objections. Completed runs export self-contained HTML
+The browser interface streams the task graph while it runs, and **Stop** ends a run
+after the step in progress. It also shows data quality findings, statistical
+evidence, model evaluation results, reviewer decisions, unresolved objections, and
+what the run cost in tokens, model calls, and time. Completed runs export self-contained HTML
 reports and JSON evidence with dataset provenance and visible caveats.
 Completed runs also support contextual follow-up questions: each creates a new
 analysis with source-run lineage, inherited review settings, and dataset-hash
@@ -116,6 +117,21 @@ flowchart TD
 8. Validated results can enter memory and are returned with their provenance and
    caveats.
 
+### When something goes wrong
+
+- **A reviewer rejects a result:** that task and every later task that used it are
+  recomputed. If the correction fails, the original comes back with the objection
+  attached.
+- **A reviewer's reply is missing or unreadable:** the result is marked "not
+  statistically reviewed". Silence is never counted as approval.
+- **The plan is unusable:** the planner gets one more attempt and is told what was
+  wrong.
+- **A hosted model provider drops the connection:** the call is retried up to twice.
+- **The run is stopped or crashes:** finished steps are kept and labelled "not
+  validated". Stopped and failed runs cannot be exported as reports.
+- **The server or connection goes away:** the browser reconnects. In the local
+  in-process mode, a run whose server died is marked as interrupted.
+
 ## Design choices
 
 ### A static graph with a dynamic analysis plan
@@ -132,8 +148,12 @@ Every generated program runs in a disposable Docker container with:
 - no network access
 - a read-only root filesystem
 - non-root execution
-- CPU, memory, process, and time limits
+- CPU, memory, process, file-size, and time limits
+- a second time limit inside the container, so it ends even if the application dies
 - read-only access to the supplied dataset
+
+Output is handled as untrusted too: captured logs are bounded, and `result.json`
+must be a regular file of valid JSON. A link to a file on the host is rejected.
 
 DuckDB also runs inside the sandbox. Generated SQL never shares a process with the
 application database. This setup is intended for a single-user local application.
@@ -169,6 +189,7 @@ Supported methods include:
 - pooled, equal, and custom direct standardization
 - ranking-reversal diagnostics
 - Mantel-Haenszel inference
+- Holm correction across the distinct tests in one analysis
 
 Invalid requests remain visible in the result instead of disappearing or crashing
 the run. See [docs/STATISTICS.md](docs/STATISTICS.md) for the request contract and
@@ -213,7 +234,8 @@ existing task. The interface keeps dissent and risks visible.
 
 ### Validated memory
 
-Only validator-passed results are stored. Retrieval is filtered by the dataset
+Only validator-passed results are stored. One disputed claim about a result, or
+about anything it was computed from, keeps it out. Retrieval is filtered by the dataset
 content hash, so a result from stale data cannot be reused for a changed dataset.
 Every reused answer points back to its source run and task.
 
@@ -266,7 +288,9 @@ configuration, which makes those specific differences directional rather than
 precise estimates.
 
 The complete table and its raw-file provenance are in
-[eval_results/SCORECARD.md](eval_results/SCORECARD.md).
+[eval_results/SCORECARD.md](eval_results/SCORECARD.md). These live scores were
+measured before the December 2026 reliability changes in the
+[build log](docs/build-log.md) and have not been rerun since.
 
 ### Held-out statistical benchmark
 
@@ -388,6 +412,9 @@ python -m analyst ask "Which shift has the best quality record?" \
 
 Add `--council-mode always` to use High-assurance mode.
 
+The run is saved as `last_run.json` in `.analyst_runs`, or in `ANALYST_RUNS_DIR` if
+that is set. Each `ask` replaces the previous file; copy it to keep it.
+
 After a run finishes, use **Download report** beside its answer, or export a CLI
 snapshot without making more model calls:
 
@@ -415,7 +442,9 @@ docker compose up --build
 ## Tests
 
 The test suite uses replayed or scripted LLM responses, so it does not require API
-keys, Docker, or model downloads.
+keys, Docker, or model downloads. It covers normal runs and the failure paths:
+rejected and unreadable reviews, bad plans, hostile sandbox output, dropped
+connections, stopped runs, and a server that dies mid-run.
 
 ```bash
 python -m pytest tests/ -q
@@ -429,9 +458,11 @@ push and uploads the benchmark's JSON evidence and Markdown report.
 
 ## Current limitations
 
-- Statistical inference does not yet include multiple-comparison correction,
-  power or equivalence analysis, continuous confounder regression adjustment, or
-  causal identification.
+- Statistical inference does not yet include power or equivalence analysis,
+  continuous confounder regression adjustment, or causal identification. The Holm
+  correction covers the tests an analysis reports, not comparisons made elsewhere.
+- Stop takes effect between steps. A model call or sandbox run already in progress
+  finishes first.
 - Survivorship bias is flagged but not automatically reconstructed into historical
   cohorts.
 - Predictive modeling is limited to binary classification and regression with at
@@ -459,6 +490,7 @@ analyst/api/        FastAPI, WebSockets, arq worker, JSON and Postgres stores
 analyst/eval/       generators, benchmarks, harnesses, and scorecards
 analyst/quality.py  deterministic profiling and data-quality rules
 analyst/reporting.py portable HTML/JSON evidence reports
+analyst/usage.py    model calls and tokens per agent
 frontend/           React, TypeScript, Vite, and React Flow interface
 docker/             sandbox, API, frontend, and Compose configuration
 docs/               architecture, methods, limitations, and build history

@@ -85,3 +85,27 @@ def test_manifest_embeds_report_and_counts_quoted_newline_rows(tmp_path):
     assert first.quality_report.total_rows == 2
     assert first.quality_report.model_dump() == second.quality_report.model_dump()
     assert "DATA QUALITY:" in first.schema_text()
+
+
+def test_missing_foreign_key_does_not_turn_valid_keys_into_orphans():
+    """One blank makes pandas read integer keys as floats: 2 becomes "2.0"."""
+    customers = pd.DataFrame({"customer_id": [1, 2, 3]})
+    orders = pd.DataFrame({"order_id": [1, 2, 3, 4], "customer_id": [1, 2, None, 9]})
+
+    report = profile_dataset({"customers": customers, "orders": orders})
+
+    (relationship,) = report.relationships
+    assert relationship.child_non_null_count == 3
+    assert relationship.orphan_count == 1  # only customer 9
+
+
+def test_mixed_iso_dates_and_timestamps_are_valid():
+    created = ["2024-01-01"] * 9 + ["2024-01-02T10:30:00"]
+    report = profile_dataset({"events": pd.DataFrame({"created": created})})
+    assert "invalid_datetime" not in {issue.code for issue in report.issues}
+    (column,) = report.tables[0].columns
+    assert column.datetime_summary["max"].startswith("2024-01-02T10:30")
+
+    broken = profile_dataset({"events": pd.DataFrame({"created": created[1:] + ["soon"]})})
+    (issue,) = [issue for issue in broken.issues if issue.code == "invalid_datetime"]
+    assert issue.affected_count == 1

@@ -39,6 +39,11 @@ VALIDATED PRIOR RESULTS on this exact dataset (statistically validated in past r
 {hits}
 """
 
+PLANNER_FEEDBACK = """
+Your previous plan could not be used: {feedback}
+Output a corrected plan as ONLY the JSON object described above.
+"""
+
 EXECUTOR_SYSTEM = """\
 You are the EXECUTOR in a multi-agent data-analysis system. You write ONE standalone
 Python script and nothing else.

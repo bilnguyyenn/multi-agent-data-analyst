@@ -19,7 +19,7 @@ import json
 from analyst.agents import prompts
 from analyst.graph.state import Artifact, CriticVerdict, DatasetManifest, TaskSpec
 from analyst.llm.client import LLMClient
-from analyst.llm.parsing import ModelOutputError, extract_json
+from analyst.llm.parsing import ModelOutputError, clip, extract_json
 
 RESULT_MAX_CHARS = 2000
 
@@ -39,7 +39,7 @@ def review(
             goal=task.goal,
             schema=dataset.schema_text(),
             code=artifact.code,
-            result=json.dumps(artifact.outcome.result)[:RESULT_MAX_CHARS],
+            result=clip(json.dumps(artifact.outcome.result), RESULT_MAX_CHARS),
         ),
     )
     base = dict(

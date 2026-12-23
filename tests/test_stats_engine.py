@@ -1,4 +1,5 @@
 """Numerical contract for the deterministic statistics layer."""
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -281,3 +282,79 @@ def test_planted_shift_and_supplier_traps_are_corrected(tmp_path):
     assert supplier.diagnostics["crude_ranking"][0] == "S2"
     assert supplier.diagnostics["adjusted_ranking"][0] == "S1"
     assert supplier.diagnostics["simpson_reversal"] is True
+
+
+def _artifact(task_id, *requests):
+    return Artifact(task_id=task_id, code="", outcome=ExecutionOutcome(
+        status="ok", result={"statistical_tests": list(requests)}))
+
+
+def _rates(request_id, a, b, n=1000):
+    return {"id": request_id, "kind": "two_proportion", "groups": [
+        {"label": "a", "successes": a, "n": n}, {"label": "b", "successes": b, "n": n}]}
+
+
+def test_two_by_two_cramers_v_matches_scipy():
+    from scipy.stats.contingency import association
+
+    counts = [[12, 188], [30, 180]]
+    evidence = evaluate_request("t", {
+        "kind": "chi_square", "rows": ["a", "b"], "columns": ["x", "y"], "counts": counts})
+    assert evidence.effects[0].value == pytest.approx(association(np.array(counts)), abs=1e-9)
+    assert "Yates" in evidence.test.name  # the p-value keeps its correction
+
+
+def test_chi_square_rejects_rates_presented_as_counts():
+    evidence = evaluate_request("t", {
+        "kind": "chi_square", "rows": ["a", "b"], "columns": ["x", "y"],
+        "counts": [[0.9, 0.1], [0.2, 0.8]]})
+    assert evidence.status == "invalid"
+    assert "whole-number counts" in evidence.warnings[0]
+
+
+def test_zero_events_do_not_mean_zero_uncertainty():
+    cells = [{"group": g, "stratum": s, "successes": k, "n": 25}
+             for g, s, k in [("A", "x", 0), ("A", "y", 0), ("B", "x", 3), ("B", "y", 4)]]
+    evidence = evaluate_request("t", {"kind": "stratified_proportion", "cells": cells})
+    intervals = {i.parameter: i for i in evidence.intervals}
+    assert intervals["adjusted_rate:A"].estimate == 0
+    assert intervals["adjusted_rate:A"].upper > 0.05
+    assert "Wilson" in intervals["adjusted_rate:A"].method
+    assert "Wilson" not in intervals["adjusted_rate:B"].method
+    difference = intervals["adjusted_rate_difference:A-B"]
+    assert difference.upper - difference.estimate > (
+        intervals["adjusted_rate:B"].estimate - intervals["adjusted_rate:B"].lower)
+    assert any("no events" in warning for warning in evidence.warnings)
+
+
+def test_holm_adjustment_matches_a_worked_example():
+    from analyst.graph.state import HypothesisTest, StatisticalEvidence
+    from analyst.stats.engine import adjust_for_multiplicity
+
+    evidence = {
+        str(index): StatisticalEvidence(
+            task_id="t", request_id=str(index), kind="k", status="computed", sample_size=10,
+            test=HypothesisTest(name="z", statistic=index, p_value=p, significant=p < 0.05))
+        for index, p in enumerate([0.01, 0.04, 0.03, 0.005])
+    }
+    adjust_for_multiplicity(evidence)
+    tests = [item.test for item in evidence.values()]
+    assert [t.adjusted_p_value for t in tests] == pytest.approx([0.03, 0.06, 0.06, 0.02])
+    assert [t.significant_adjusted for t in tests] == [True, False, False, True]
+    assert all(t.significant and t.family_size == 4 for t in tests)
+    assert "exploratory" in evidence["1"].warnings[0] and not evidence["0"].warnings
+
+
+def test_adjustment_counts_distinct_tests_across_tasks():
+    alone = evaluate_artifacts({"t1": _artifact("t1", _rates("x", 20, 40))})
+    assert alone["t1:x"].test.adjusted_p_value is None
+
+    # t2 repeats its input's test: still one hypothesis
+    repeated = evaluate_artifacts({"t1": _artifact("t1", _rates("x", 20, 40)),
+                                   "t2": _artifact("t2", _rates("again", 20, 40))})
+    assert repeated["t2:again"].test.adjusted_p_value is None
+
+    several = evaluate_artifacts({"t1": _artifact("t1", _rates("x", 20, 40), _rates("x", 30, 31)),
+                                  "t2": _artifact("t2", _rates("y", 10, 25))})
+    assert set(several) == {"t1:x", "t1:x_2", "t2:y"}  # a repeated id hides nothing
+    assert {item.test.family_size for item in several.values()} == {3}

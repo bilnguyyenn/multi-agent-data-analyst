@@ -40,35 +40,46 @@ class RunStore:
         })
 
     def read(self, run_id: str) -> dict | None:
-        p = self._path(run_id)
-        if not p.exists():
+        try:
+            with self._lock:
+                return json.loads(self._path(run_id).read_text())
+        except FileNotFoundError:
             return None
-        with self._lock:
-            return json.loads(p.read_text())
 
     def list_runs(self, limit: int = 50) -> list[dict]:
-        runs = []
-        for p in sorted(self.root.glob("*.json"), key=os.path.getmtime, reverse=True)[:limit]:
+        runs: list[dict] = []
+        for p in sorted(self.root.glob("*.json"), key=os.path.getmtime, reverse=True):
+            if len(runs) == limit:
+                break
             try:
                 r = json.loads(p.read_text())
-                runs.append({k: r.get(k) for k in
-                             ("run_id", "question", "status", "created_at", "answer")})
             except (json.JSONDecodeError, OSError):
                 continue
+            if r.get("run_id") != p.stem:
+                continue  # the CLI's last_run.json snapshot is not a run the API can open
+            runs.append({k: r.get(k) for k in
+                         ("run_id", "question", "status", "created_at", "answer")})
         return runs
 
     def update(self, run_id: str, **fields: Any) -> None:
         with self._lock:
             data = json.loads(self._path(run_id).read_text())
             data.update(fields)
-            self._path(run_id).write_text(json.dumps(data, indent=2, default=str))
+            self._replace(run_id, data)
 
     def append_event(self, run_id: str, event: dict) -> None:
         with self._lock:
             data = json.loads(self._path(run_id).read_text())
             data["events"].append(event)
-            self._path(run_id).write_text(json.dumps(data, indent=2, default=str))
+            self._replace(run_id, data)
 
     def _write(self, run_id: str, data: dict) -> None:
         with self._lock:
-            self._path(run_id).write_text(json.dumps(data, indent=2, default=str))
+            self._replace(run_id, data)
+
+    def _replace(self, run_id: str, data: dict) -> None:
+        """Swap the file in one step. Writing in place empties it first, so a crash
+        mid-write loses the run and a reader at that moment sees invalid JSON."""
+        temporary = self.root / f".{run_id}.{os.getpid()}.tmp"
+        temporary.write_text(json.dumps(data, indent=2, default=str))
+        os.replace(temporary, self._path(run_id))

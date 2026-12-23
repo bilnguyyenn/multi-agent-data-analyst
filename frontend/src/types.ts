@@ -51,6 +51,17 @@ export interface HypothesisTest {
   null_value: number | null;
   alpha: number;
   significant: boolean;
+  // Present when the analysis ran several distinct tests (Holm correction).
+  adjusted_p_value?: number | null;
+  significant_adjusted?: boolean | null;
+  family_size?: number;
+}
+
+export interface Usage {
+  calls: number;
+  tokens: number;
+  duration_s?: number;
+  by_agent: Record<string, { calls: number; tokens: number }>;
 }
 
 export interface StatisticalEvidence {
@@ -233,8 +244,8 @@ export interface FollowupContext {
 }
 
 export type WsMessage =
-  | { type: "replay"; run: { question?: string; parent_run_id?: string | null; followup_context?: FollowupContext | null; status: string; answer: string | null; dag: Record<string, TaskInfo>; events: AgentEvent[]; claims: Claim[]; statistical_evidence?: StatisticalEvidence[]; predictive_evidence?: PredictiveEvidence[]; data_quality_report?: DataQualityReport | null; council_findings?: CouncilFinding[]; council_decisions?: CouncilDecision[]; council_routing?: CouncilRoutingDecision | null } }
+  | { type: "replay"; run: { question?: string; parent_run_id?: string | null; followup_context?: FollowupContext | null; status: string; answer: string | null; dag: Record<string, TaskInfo>; events: AgentEvent[]; claims: Claim[]; statistical_evidence?: StatisticalEvidence[]; predictive_evidence?: PredictiveEvidence[]; data_quality_report?: DataQualityReport | null; council_findings?: CouncilFinding[]; council_decisions?: CouncilDecision[]; council_routing?: CouncilRoutingDecision | null; usage?: Usage | null } }
   | { type: "status"; status: string; detail?: string }
   | { type: "node_update"; tasks: TaskInfo[]; new_events: AgentEvent[]; statistical_evidence?: StatisticalEvidence[]; predictive_evidence?: PredictiveEvidence[]; data_quality_report?: DataQualityReport | null; council_findings?: CouncilFinding[]; council_decisions?: CouncilDecision[]; council_routing?: CouncilRoutingDecision | null }
-  | { type: "answer"; answer: string; claims: Claim[]; statistical_evidence?: StatisticalEvidence[]; predictive_evidence?: PredictiveEvidence[]; data_quality_report?: DataQualityReport | null; council_findings?: CouncilFinding[]; council_decisions?: CouncilDecision[]; council_routing?: CouncilRoutingDecision | null }
+  | { type: "answer"; answer: string; claims: Claim[]; statistical_evidence?: StatisticalEvidence[]; predictive_evidence?: PredictiveEvidence[]; data_quality_report?: DataQualityReport | null; council_findings?: CouncilFinding[]; council_decisions?: CouncilDecision[]; council_routing?: CouncilRoutingDecision | null; usage?: Usage | null }
   | { type: "stream_end" };

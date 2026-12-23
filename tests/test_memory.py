@@ -159,3 +159,37 @@ def test_hallucinated_memory_id_downgrades_to_recompute(tmp_path, monkeypatch):
     t1 = state["dag"]["t1"]
     assert t1.kind == "python" and t1.reuse_of is None  # downgraded, then computed
     assert t1.status == "done"
+
+
+def test_disputed_results_are_not_remembered(tmp_path):
+    store = make_store(tmp_path)
+
+    def artifact(tid):
+        return Artifact(task_id=tid, code="", outcome=ExecutionOutcome(status="ok", result={"x": 1}))
+
+    def claim(tid, verdict):
+        return ValidatedClaim(task_id=tid, claim="c", verdict=verdict)
+
+    dag = {"t1": TaskSpec(id="t1", goal="base", status="done"),
+           "t2": TaskSpec(id="t2", goal="derived", depends_on=["t1"], status="done"),
+           "t3": TaskSpec(id="t3", goal="separate", status="done")}
+    artifacts = {tid: artifact(tid) for tid in dag}
+
+    # one passing claim does not outweigh another claim about the same number
+    assert store.store_run("r", "q", "h", dag, artifacts,
+                           [claim("t1", "pass"), claim("t1", "caveat")]) == 0
+    # a caveat on an input applies to what was computed from it
+    assert store.store_run("r", "q", "h", dag, artifacts, [
+        claim("t1", "caveat"), claim("t2", "pass"), claim("t3", "pass")]) == 1
+    assert [m["goal"] for m in store.col.get()["metadatas"]] == ["separate"]
+
+
+def test_unavailable_memory_is_reported_not_raised(tmp_path, monkeypatch):
+    from analyst.memory.store import open_memory
+
+    blocked = tmp_path / "a-file"
+    blocked.write_text("")
+    monkeypatch.setenv("ANALYST_MEMORY_DIR", str(blocked / "memory"))
+    store, problem = open_memory()
+    assert store is None
+    assert problem

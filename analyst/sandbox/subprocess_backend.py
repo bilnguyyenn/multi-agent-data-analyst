@@ -17,14 +17,13 @@ from __future__ import annotations
 
 import os
 import resource
-import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
 from analyst.graph.state import ExecutionOutcome
-from analyst.sandbox.runner import collect_result, write_deps
+from analyst.sandbox.runner import collect_result, run_bounded, write_deps
 
 MEM_LIMIT_BYTES = 1024**3  # 1 GiB address space
 
@@ -77,22 +76,20 @@ class SubprocessRunner:
                 "PYTHONPATH": os.pathsep.join(p for p in sys.path if p),
             }
             start = time.monotonic()
-            try:
-                proc = subprocess.run(
-                    [sys.executable, "code.py"],
-                    cwd=work, env=env, capture_output=True, text=True,
-                    timeout=timeout_s, preexec_fn=_rlimits,
-                )
-            except subprocess.TimeoutExpired:
-                return ExecutionOutcome(
-                    status="timeout", stderr=f"[sandbox] killed after {timeout_s}s",
-                    duration_s=time.monotonic() - start,
-                )
+            returncode, stdout, stderr = run_bounded(
+                [sys.executable, "code.py"], timeout_s,
+                cwd=work, env=env, preexec_fn=_rlimits,
+            )
             duration = time.monotonic() - start
-            if proc.returncode != 0:
-                status = "oom_or_killed" if proc.returncode in (-9, 137) else "error"
+            if returncode is None:
                 return ExecutionOutcome(
-                    status=status, stdout=proc.stdout, stderr=proc.stderr,
+                    status="timeout", stdout=stdout,
+                    stderr=f"[sandbox] killed after {timeout_s}s",
                     duration_s=duration,
                 )
-            return collect_result(work, proc.stdout, proc.stderr, duration)
+            if returncode != 0:
+                return ExecutionOutcome(
+                    status="oom_or_killed" if returncode in (-9, 137) else "error",
+                    stdout=stdout, stderr=stderr, duration_s=duration,
+                )
+            return collect_result(work, stdout, stderr, duration)

@@ -19,14 +19,20 @@ import asyncio
 import json
 import os
 from collections import defaultdict
-from typing import AsyncIterator, Protocol
+from contextlib import asynccontextmanager
+from typing import AsyncContextManager, AsyncIterator, Awaitable, Callable, Protocol
 
-DONE_SENTINEL = {"type": "stream_end"}
+# Waits up to `timeout` seconds for the next event; None means none arrived in time.
+NextEvent = Callable[[float], Awaitable[dict | None]]
 
 
 class EventBus(Protocol):
     async def publish(self, run_id: str, event: dict) -> None: ...
-    def subscribe(self, run_id: str) -> AsyncIterator[dict]: ...
+
+    def listen(self, run_id: str) -> AsyncContextManager[NextEvent]:
+        """Listening has started once the context is entered, so a caller can then read
+        the stored history without missing an event published in between."""
+        ...
 
 
 class InProcessEventBus:
@@ -37,17 +43,23 @@ class InProcessEventBus:
         for q in self._queues.get(run_id, []):
             q.put_nowait(event)
 
-    async def subscribe(self, run_id: str) -> AsyncIterator[dict]:
+    @asynccontextmanager
+    async def listen(self, run_id: str) -> AsyncIterator[NextEvent]:
         q: asyncio.Queue = asyncio.Queue()
         self._queues[run_id].append(q)
+
+        async def next_event(timeout: float) -> dict | None:
+            try:
+                return await asyncio.wait_for(q.get(), timeout)
+            except asyncio.TimeoutError:
+                return None
+
         try:
-            while True:
-                event = await q.get()
-                yield event
-                if event.get("type") == "stream_end":
-                    return
+            yield next_event
         finally:
             self._queues[run_id].remove(q)
+            if not self._queues[run_id]:
+                del self._queues[run_id]
 
 
 class RedisEventBus:
@@ -65,17 +77,19 @@ class RedisEventBus:
     async def publish(self, run_id: str, event: dict) -> None:
         await self.redis.publish(self._channel(run_id), json.dumps(event, default=str))
 
-    async def subscribe(self, run_id: str) -> AsyncIterator[dict]:
+    @asynccontextmanager
+    async def listen(self, run_id: str) -> AsyncIterator[NextEvent]:
         pubsub = self.redis.pubsub()
         await pubsub.subscribe(self._channel(run_id))
+        # Consume the confirmation: until it arrives, a publish can still be missed.
+        await pubsub.get_message(timeout=5)
+
+        async def next_event(timeout: float) -> dict | None:
+            msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=timeout)
+            return json.loads(msg["data"]) if msg else None
+
         try:
-            async for msg in pubsub.listen():
-                if msg["type"] != "message":
-                    continue
-                event = json.loads(msg["data"])
-                yield event
-                if event.get("type") == "stream_end":
-                    return
+            yield next_event
         finally:
             await pubsub.unsubscribe(self._channel(run_id))
             await pubsub.aclose()

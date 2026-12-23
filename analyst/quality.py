@@ -93,7 +93,26 @@ def _datetime_parse(series: pd.Series) -> tuple[pd.Series, float]:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=UserWarning)
         parsed = pd.to_datetime(non_null, errors="coerce", utc=True)
+        # pandas infers ONE format from the first value, so "2024-01-01" followed by
+        # "2024-01-01T10:00" looks invalid. ISO 8601 is unambiguous: retry those.
+        unparsed = parsed.isna()
+        if unparsed.any():
+            parsed = parsed.where(~unparsed, pd.to_datetime(
+                non_null.astype(str), errors="coerce", utc=True, format="ISO8601"
+            ))
     return parsed, float(parsed.notna().mean())
+
+
+def _key_strings(series: pd.Series) -> pd.Series:
+    """Non-null keys as comparable text.
+
+    One missing value makes pandas read an integer key column as float, and "7.0"
+    never matches "7": every valid reference would be reported as an orphan.
+    """
+    values = series.dropna()
+    if ptypes.is_float_dtype(values.dtype) and (values % 1 == 0).all():
+        values = values.astype("Int64")
+    return values.astype(str)
 
 
 def _semantic_type(series: pd.Series, column: str, distinct: int, non_null: int) -> str:
@@ -466,10 +485,10 @@ def _infer_relationships(
             continue
         parent = best[0]
         parent_column = original_names[(parent, normalized_column)]
-        parent_values = set(frames[parent][parent_column].dropna().astype(str))
+        parent_values = set(_key_strings(frames[parent][parent_column]))
         for child in sorted(table for table in tables if table != parent):
             child_column = original_names[(child, normalized_column)]
-            child_values = frames[child][child_column].dropna().astype(str)
+            child_values = _key_strings(frames[child][child_column])
             orphan_count = int((~child_values.isin(parent_values)).sum())
             relationship = RelationshipProfile(
                 column=child_column,

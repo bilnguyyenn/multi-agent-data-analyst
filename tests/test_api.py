@@ -323,3 +323,274 @@ def test_browser_csv_upload_rejects_path_traversal(client):
 
     assert response.status_code == 400
     assert "invalid CSV filename" in response.json()["detail"]
+
+
+def _store():
+    import analyst.api.app as app_module
+    return app_module.store
+
+
+def _messages(api, run_id):
+    received = []
+    with api.websocket_connect(f"/runs/{run_id}/stream") as ws:
+        while not received or received[-1]["type"] != "stream_end":
+            received.append(ws.receive_json())
+    return received
+
+
+def test_run_that_ends_while_a_client_connects_is_still_announced(client, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    import analyst.api.app as app_module
+
+    api, data_dir = client
+    store = _store()
+    store.create("racing", "q", data_dir, {})
+    store.update("racing", status="running")
+    listen = app_module.bus.listen
+
+    @asynccontextmanager
+    async def finishes_meanwhile(run_id):
+        store.update(run_id, status="done", answer="finished in the gap")
+        async with listen(run_id) as next_event:
+            yield next_event
+
+    monkeypatch.setattr(app_module.bus, "listen", finishes_meanwhile)
+    replay, end = _messages(api, "racing")
+    assert replay["run"]["answer"] == "finished in the gap"
+    assert end["type"] == "stream_end"
+
+
+def test_silent_stream_falls_back_to_the_store(client, monkeypatch):
+    """A worker that dies, or a lost message, must not leave the client waiting."""
+    import analyst.api.app as app_module
+
+    api, data_dir = client
+    store = _store()
+    store.create("silent", "q", data_dir, {})
+    store.update("silent", status="running")
+    monkeypatch.setattr(app_module, "STREAM_CHECK_S", 0.05)
+    received = []
+    with api.websocket_connect("/runs/silent/stream") as ws:
+        received.append(ws.receive_json())
+        store.update("silent", status="error", answer="worker died")
+        while received[-1]["type"] != "stream_end":
+            received.append(ws.receive_json())
+    assert [m["type"] for m in received] == ["replay", "replay", "stream_end"]
+    assert received[1]["run"]["answer"] == "worker died"
+
+
+def test_replayed_events_are_not_delivered_twice(client):
+    import asyncio
+
+    import analyst.api.app as app_module
+
+    api, data_dir = client
+    store = _store()
+    store.create("overlap", "q", data_dir, {})
+    store.update("overlap", status="running")
+    old = {"ts": 1.0, "node": "memory", "hits": [("m1", 0.9)]}  # a tuple becomes a JSON list
+    new = {"ts": 2.0, "node": "plan"}
+    store.append_event("overlap", old)
+    with api.websocket_connect("/runs/overlap/stream") as ws:
+        assert len(ws.receive_json()["run"]["events"]) == 1
+        for event in ({"type": "node_update", "tasks": [], "new_events": [old, new]},
+                      {"type": "stream_end"}):
+            ws.portal.call(app_module.bus.publish, "overlap", event)
+        assert ws.receive_json()["new_events"] == [new]
+        assert ws.receive_json()["type"] == "stream_end"
+    assert asyncio.iscoroutinefunction(app_module.bus.publish)
+
+
+def test_run_from_a_stopped_server_is_closed(client):
+    import subprocess
+    import sys
+
+    api, data_dir = client
+    finished = subprocess.Popen([sys.executable, "-c", ""])
+    finished.wait()
+    store = _store()
+    store.create("orphan", "q", data_dir, {})
+    store.update("orphan", status="running", owner_pid=finished.pid)
+
+    assert api.get("/runs").json()[0]["status"] == "error"
+    assert "server stopped" in api.get("/runs/orphan").json()["answer"]
+    assert _messages(api, "orphan")[-1]["type"] == "stream_end"
+
+
+class _ScriptedClient:
+    """Replays the fixture's script, running a hook before each model call."""
+
+    def __init__(self, hook):
+        from analyst.llm.replay import ReplayClient
+
+        self.replay, self.hook = ReplayClient.from_env(), hook
+
+    def complete(self, *, role, system, user):
+        self.hook(role)
+        return self.replay.complete(role=role, system=system, user=user)
+
+
+def _execute(run_id, data_dir, monkeypatch, hook):
+    from analyst.api.runner import execute_run
+
+    store, published = _store(), []
+    monkeypatch.setattr("analyst.api.runner.make_client", lambda **kw: _ScriptedClient(hook))
+    options = {"no_memory": True}
+    store.create(run_id, "how many work orders?", data_dir, options)
+    execute_run(run_id, "how many work orders?", data_dir, options, store, published.append)
+    return store.read(run_id), published
+
+
+def test_cancel_stops_before_the_next_model_call(client, monkeypatch):
+    api, data_dir = client
+    called = []
+
+    def cancel_while_planning(role):
+        called.append(role)
+        if role == "planner":
+            assert api.post("/runs/stopme/cancel").status_code == 202
+
+    run, published = _execute("stopme", data_dir, monkeypatch, cancel_while_planning)
+    assert called == ["planner"]
+    assert run["status"] == "cancelled"
+    assert run["usage"]["calls"] == 1
+    assert [m["type"] for m in published[-3:]] == ["answer", "status", "stream_end"]
+    assert api.post("/runs/stopme/cancel").status_code == 409
+    assert api.post("/runs/nope/cancel").status_code == 404
+
+
+def test_crash_keeps_the_finished_steps(client, monkeypatch):
+    api, data_dir = client
+
+    def fail_validation(role):
+        if role == "validator":
+            raise RuntimeError("provider went away")
+
+    run, published = _execute("crash", data_dir, monkeypatch, fail_validation)
+    assert run["status"] == "error"
+    assert "provider went away" in run["answer"]
+    assert "not validated" in run["answer"] and "3000 work orders" in run["answer"]
+    assert run["dag"]["t1"]["status"] == "done"
+    assert api.get("/runs/crash/report").status_code == 409  # still not a finished analysis
+    assert next(m for m in published if m["type"] == "answer")["answer"] == run["answer"]
+
+
+def test_unreachable_queue_fails_the_request_and_the_run(client, monkeypatch):
+    api, data_dir = client
+
+    async def refuse(*args, **kwargs):
+        raise ConnectionRefusedError("no redis")
+
+    monkeypatch.delenv("ANALYST_DEV_INPROCESS")
+    monkeypatch.setattr("arq.create_pool", refuse)
+    response = api.post("/runs", json={"question": "q", "data_dir": data_dir})
+    assert response.status_code == 503
+    assert "Redis" in response.json()["detail"]
+    assert api.get("/runs").json()[0]["status"] == "error"
+
+
+@pytest.mark.parametrize("payload", [{"question": "  "}, {"question": "q", "timeout": 0}])
+def test_unusable_run_requests_are_rejected(client, payload):
+    api, _ = client
+    assert api.post("/runs", json=payload).status_code == 422
+    assert api.get("/runs").json() == []
+
+
+def test_run_files_are_replaced_whole_and_foreign_files_ignored(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from analyst.api.runstore import RunStore
+
+    store = RunStore(tmp_path)
+    store.create("r1", "q", "d", {})
+    (tmp_path / "last_run.json").write_text('{"question": "from the CLI"}')
+    reader = RunStore(tmp_path)  # another process: does not share the writer's lock
+
+    def write():
+        for index in range(150):
+            store.append_event("r1", {"index": index})
+
+    with ThreadPoolExecutor(1) as pool:
+        writing = pool.submit(write)
+        while not writing.done():
+            assert [run["run_id"] for run in reader.list_runs()] == ["r1"]
+        writing.result()
+    assert len(store.read("r1")["events"]) == 150
+    assert not list(tmp_path.glob(".*"))
+
+
+def test_redis_listener_is_subscribed_before_history_is_read():
+    import asyncio
+
+    from analyst.api.events import RedisEventBus
+
+    log = []
+
+    class PubSub:
+        messages = [{"type": "subscribe"}, None, {"data": '{"type": "status"}'}]
+
+        async def subscribe(self, channel):
+            log.append(channel)
+
+        async def get_message(self, ignore_subscribe_messages=False, timeout=0):
+            return self.messages.pop(0)
+
+        async def unsubscribe(self, channel):
+            log.append("unsubscribed")
+
+        async def aclose(self):
+            log.append("closed")
+
+    class Redis:
+        def pubsub(self):
+            return PubSub()
+
+    async def scenario():
+        bus = RedisEventBus()
+        bus.redis = Redis()
+        async with bus.listen("r1") as next_event:
+            assert log == ["analyst:run:r1"]
+            return await next_event(0.1), await next_event(0.1)
+
+    assert asyncio.run(scenario()) == (None, {"type": "status"})
+    assert log[-2:] == ["unsubscribed", "closed"]
+
+
+def test_worker_publishes_in_order_and_survives_a_lost_connection(monkeypatch):
+    """Sends that overlap can deliver "stream_end" before the answer."""
+    import asyncio
+
+    import analyst.api.worker as worker
+
+    sent = []
+
+    class Bus:
+        async def publish(self, run_id, event):
+            if event["type"] == "lost":
+                raise ConnectionError("redis went away")
+            await asyncio.sleep(0.05 if event["type"] == "answer" else 0)
+            sent.append(event["type"])
+
+    def fake_execute(run_id, question, data_dir, options, store, publish):
+        for kind in ("lost", "answer", "stream_end"):
+            publish({"type": kind})
+
+    monkeypatch.setattr(worker, "make_run_store", lambda: None)
+    monkeypatch.setattr(worker, "execute_run", fake_execute)
+    assert asyncio.run(worker.run_analysis({"bus": Bus()}, "r1", "q", "d", {})) == "r1"
+    assert sent == ["answer", "stream_end"]
+
+
+def test_usage_counts_model_calls_only():
+    from analyst.usage import usage_summary
+
+    usage = usage_summary([
+        {"node": "plan", "model": "m", "input_tokens": 10, "output_tokens": 5},
+        {"node": "execute", "model": "m", "tokens": 20},
+        {"node": "execute", "model": "m", "tokens": 30},
+        {"node": "execute", "status": "ok"},  # reused result: no model, no cost
+        {"node": "schedule", "dispatch": ["t1"]},
+    ])
+    assert usage == {"calls": 3, "tokens": 65, "by_agent": {
+        "plan": {"calls": 1, "tokens": 15}, "execute": {"calls": 2, "tokens": 50}}}

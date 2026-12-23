@@ -162,8 +162,9 @@ def test_unparseable_validator_fails_open(dataset, sandbox):
          "validator": [{"text": "all good probably"}]},
         dataset, sandbox,
     )
-    assert state["dag"]["t1"].status == "done"
-    assert any("defaulted to pass" in c.note for c in state["claims"])
+    assert state["dag"]["t1"].status == "done"  # the result is still reported...
+    assert [c.verdict for c in state["claims"]] == ["caveat"]  # ...but not as reviewed
+    assert "could not be read" in state["answer"]
 
 
 def test_deterministic_statistics_reach_validator_state_and_answer(dataset, sandbox):

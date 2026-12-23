@@ -9,7 +9,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import uuid
+from typing import Any
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -519,7 +521,26 @@ def main(argv: list[str] | None = None) -> int:
             print(f"integrity gate ignored {len(rejected)} broken/partial saved run(s)")
         return 0
 
-    # ---- ask ----
+    try:
+        return _ask(args)
+    except (RuntimeError, OSError, ValueError) as exc:
+        # Setup problems (no Docker, no key, no CSVs) already explain themselves.
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _plain(value: Any) -> Any:
+    """Convert the graph state to JSON types at any depth."""
+    if hasattr(value, "model_dump"):
+        return value.model_dump()
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    return value
+
+
+def _ask(args: argparse.Namespace) -> int:
     if args.sandbox:
         os.environ["ANALYST_SANDBOX"] = args.sandbox
     if args.provider:
@@ -536,9 +557,11 @@ def main(argv: list[str] | None = None) -> int:
     manifest = build_manifest(args.data)
     memory = None
     if not args.no_memory:
-        from analyst.memory.store import MemoryStore
+        from analyst.memory.store import open_memory
 
-        memory = MemoryStore()
+        memory, problem = open_memory()
+        if problem:
+            print(f"memory disabled for this run: {problem}", file=sys.stderr)
 
     graph = build_graph(
         llm, sandbox, exec_timeout_s=args.timeout,
@@ -559,32 +582,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.json:
-        out = dict(state)
+        out = _plain(state)
         out["status"] = "done"
-        out["dataset"] = state["dataset"].model_dump()
-        out["dag"] = {k: v.model_dump() for k, v in state.get("dag", {}).items()}
-        out["artifacts"] = {
-            k: v.model_dump() for k, v in state.get("artifacts", {}).items()
-        }
-        out["budgets"] = state["budgets"].model_dump() if state.get("budgets") else None
-        out["council_findings"] = {
-            k: v.model_dump() for k, v in state.get("council_findings", {}).items()
-        }
-        out["council_decisions"] = [
-            decision.model_dump() for decision in state.get("council_decisions", [])
-        ]
-        out["council_routing"] = (
-            state["council_routing"].model_dump()
-            if state.get("council_routing") else None
-        )
-        out["statistical_evidence"] = {
-            k: value.model_dump()
-            for k, value in state.get("statistical_evidence", {}).items()
-        }
-        out["predictive_evidence"] = {
-            k: value.model_dump()
-            for k, value in state.get("predictive_evidence", {}).items()
-        }
+        out.pop("rejected_results", None)  # internal recovery state
         print(json.dumps(out, indent=2, default=str))
         return 0
 
@@ -594,8 +594,8 @@ def main(argv: list[str] | None = None) -> int:
 
     from analyst.reporting import dataset_provenance
 
-    dump_dir = Path(".analyst_runs")
-    dump_dir.mkdir(exist_ok=True)
+    dump_dir = Path(os.environ.get("ANALYST_RUNS_DIR", ".analyst_runs"))
+    dump_dir.mkdir(parents=True, exist_ok=True)
     (dump_dir / "last_run.json").write_text(
         json.dumps(
             {
@@ -670,11 +670,13 @@ def main(argv: list[str] | None = None) -> int:
         if t.status == "failed" and art:
             tail = (art.outcome.stderr or art.outcome.stdout or "(no output)").strip()
             print(f"           last failure ({art.outcome.status}): {tail[-300:]}")
-    print("\nfull state saved to .analyst_runs/last_run.json")
-    total = sum(
-        a.input_tokens + a.output_tokens for a in state.get("artifacts", {}).values()
-    )
-    print(f"\ntotal executor tokens: {total}")
+    print(f"\nfull state saved to {dump_dir / 'last_run.json'}")
+    from analyst.usage import usage_summary
+
+    usage = usage_summary(state.get("events", []))
+    print(f"\nmodel usage: {usage['tokens']:,} tokens in {usage['calls']} calls")
+    for agent, spent in usage["by_agent"].items():
+        print(f"  {agent}: {spent['tokens']:,} tokens, {spent['calls']} calls")
     return 0
 
 

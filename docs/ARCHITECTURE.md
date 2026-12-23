@@ -188,7 +188,9 @@ budget remains. Confounding/mix failures deterministically add a
 `stratified_proportion` contract to that retry: the executor emits a complete
 group-by-stratum sufficient-statistics grid, and the engine performs direct
 standardization, overlap checks, pairwise Simpson-reversal detection, and (for two
-groups) Mantel-Haenszel inference. Power, multiplicity correction, continuous-
+groups) Mantel-Haenszel inference. Distinct tests within one analysis receive a Holm
+adjustment. A recomputation also reruns every downstream task, and a result whose
+review is missing or unreadable becomes a `caveat`, never a `pass`. Power, continuous-
 confounder regression, and causal identification remain separate future increments.
 
 ### 2.7 Governed predictive modeling
@@ -215,7 +217,7 @@ as deterministic inference. Full contracts and limitations are in
 - **Embeddings:** local `sentence-transformers` (MiniLM) — free, no API dependency.
 - **Two Chroma collections:** `runs` (whole-question level) and `subresults` (validated sub-task level, the reuse unit).
 - **Query (plan time):** embed the question + schema fingerprint → top-k over `subresults`, filtered by `dataset_content_hash` (a cached result from *stale data* is worse than recomputing — the hash filter is the staleness guard). Hits above a similarity threshold are offered to the planner, which may emit `kind="reuse"` nodes instead of recompute nodes.
-- **Write (run end):** only claims that passed the validator are embedded and stored, with metadata pointing at the Postgres run/step rows. Rejected work is never stored as reusable truth. (Stretch: store critic findings as "known pitfalls for this dataset," retrieved at critique time.)
+- **Write (run end):** only results whose every claim passed the validator, and whose inputs were not disputed, are embedded and stored, with metadata pointing at the Postgres run/step rows. Rejected work is never stored as reusable truth. (Stretch: store critic findings as "known pitfalls for this dataset," retrieved at critique time.)
 - **Provenance:** reused results are cited in the report as reused-from-run-X, validated-on-date-Y.
 
 ---
@@ -257,8 +259,10 @@ tiers:
 | Dataset mounted read-only | `-v data:/data:ro` | Source data mutation |
 | CPU / memory / process caps | `--cpus 1 --memory 1g --pids-limit 128` | Resource exhaustion, fork bombs |
 | Non-root, no capabilities | `--user nobody --cap-drop ALL --security-opt no-new-privileges` | Privilege escalation |
+| File-size cap | `--ulimit fsize` (64 MB) | Filling the host disk through `/out` |
 | Hard wall-clock timeout | Runner kills container at 60 s | Infinite loops |
-| Output contract | Result must be `result.json` (schema-validated); stdout truncated | Log flooding, malformed handoff |
+| Backstop timeout | `timeout --signal=KILL` inside the container, 10 s after the runner's limit | Containers that outlive a crashed server |
+| Output contract | `result.json` must be a regular file, opened without following links, size-capped, valid JSON; stdout/stderr bounded while they are read | Reading host files through a link, log flooding, malformed handoff |
 
 **SQL without exposing the app DB:** generated SQL runs via **DuckDB inside the sandbox** over the dataset files. Generated code can never see the application's Postgres — real SQL capability, zero blast radius. Clean interview line: *"the LLM's code and my system's database are never on the same side of the wall."*
 
@@ -270,8 +274,8 @@ tiers:
 
 ## 5. Backend, frontend, observability
 
-- **FastAPI (async):** `POST /runs` → enqueue, return `run_id` · `GET /runs/{id}` → state from Postgres · `WS /runs/{id}/stream` → live events. The API process never runs agent graphs.
-- **Event flow:** worker publishes structured events (`node_started`, `token_delta`, `verdict`, `task_state_changed`) to Redis pub/sub → FastAPI fans out to WebSocket clients. UI can also rebuild current state from checkpoints on reconnect — streaming is UX, Postgres is truth.
+- **FastAPI (async):** `POST /runs` → enqueue, return `run_id` · `GET /runs/{id}` → state from Postgres · `WS /runs/{id}/stream` → live events · `POST /runs/{id}/cancel` → stop before the next step. The API process never runs agent graphs.
+- **Event flow:** worker publishes structured events (`node_started`, `token_delta`, `verdict`, `task_state_changed`) to Redis pub/sub → FastAPI fans out to WebSocket clients. UI can also rebuild current state from checkpoints on reconnect — streaming is UX, Postgres is truth. The stream subscribes before it reads the stored run, so an event cannot fall between the two, and it rereads the store every few seconds in case a worker died without a final message.
 - **React + TypeScript UI:** live DAG view (React Flow — nodes colored by status, critic rejections visibly snapping tasks back), a per-agent reasoning stream pane, and a run history page. Vite + React Query + native WebSocket; no Redux (over-engineering at this scale).
 - **Observability: OpenTelemetry + Jaeger** (both free/self-hosted; LangSmith is a paid SaaS — wrong fit for a $0 constraint, and OTel is the vendor-neutral skill). One span per agent node, child spans per LLM call and sandbox execution, attributes for tokens in/out and computed cost. The demo moment: a Jaeger flame graph of a run showing parallel executor branches and exactly where time and tokens went.
 

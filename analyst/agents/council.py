@@ -21,7 +21,7 @@ from analyst.graph.state import (
     TaskSpec,
 )
 from analyst.llm.client import LLMClient
-from analyst.llm.parsing import ModelOutputError, extract_json
+from analyst.llm.parsing import ModelOutputError, clip, extract_json
 
 SPECIALISTS: tuple[CouncilRole, ...] = ("metric", "statistical", "data_quality")
 
@@ -65,7 +65,7 @@ def evidence_text(
             continue
         packets.append(
             f'- task_id={task_id}; goal="{task.goal}"\n'
-            f"  result={json.dumps(artifact.outcome.result, default=str)[:ARTIFACT_RESULT_CHARS]}\n"
+            f"  result={clip(json.dumps(artifact.outcome.result, default=str), ARTIFACT_RESULT_CHARS)}\n"
             f"  executed_code:\n{artifact.code[-ARTIFACT_CODE_CHARS:]}"
         )
     sections = ["\n\n".join(packets) or "(no completed artifacts)"]
@@ -76,7 +76,7 @@ def evidence_text(
         }
         sections.append(
             "Deterministic statistical evidence:\n"
-            + json.dumps(payload, default=str, indent=2)[:DETERMINISTIC_EVIDENCE_CHARS]
+            + clip(json.dumps(payload, default=str, indent=2), DETERMINISTIC_EVIDENCE_CHARS)
         )
     if predictive_evidence:
         payload = {
@@ -85,7 +85,7 @@ def evidence_text(
         }
         sections.append(
             "Deterministic predictive evidence:\n"
-            + json.dumps(payload, default=str, indent=2)[:DETERMINISTIC_EVIDENCE_CHARS]
+            + clip(json.dumps(payload, default=str, indent=2), DETERMINISTIC_EVIDENCE_CHARS)
         )
     return "\n\n".join(sections)
 

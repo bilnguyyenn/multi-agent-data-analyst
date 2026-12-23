@@ -9,7 +9,7 @@ can be reviewed offline, printed, or used in a portfolio demonstration.
 Open a completed run in history. The answer heading offers **Download report**
 and **JSON evidence**. HTML opens in a browser without scripts, external assets,
 or a running Analyst server. Use the browser's Print command to save a PDF.
-Queued, running, or errored runs cannot be exported as completed reports.
+Queued, running, stopped, or errored runs cannot be exported as completed reports.
 
 The results panel scrolls independently of the sidebar. Its task graph has a
 bounded height so graph nodes cannot overlap evidence or download controls when
@@ -27,7 +27,8 @@ python -m analyst export-report .analyst_runs/last_run.json --out evidence.json
 
 The output suffix chooses HTML or JSON. `--format html` / `--format json` can
 override it. Exporting does not rerun the analysis or contact a model provider.
-Invalid input returns exit status 1 and leaves an existing output untouched.
+`ask` saves to `ANALYST_RUNS_DIR` when it is set, and replaces the previous
+`last_run.json` each time. Invalid input returns exit status 1 and leaves an existing output untouched.
 Older CLI snapshots missing completion status need a new complete run; historical
 API runs remain exportable, with unavailable provenance labeled **Not recorded**.
 

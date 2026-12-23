@@ -2,9 +2,10 @@
 
 Design rules (ARCHITECTURE.md §2.5), each defensible on its own:
 
-1. WRITE ONLY VALIDATED RESULTS. A sub-result enters memory only if its claim
-   passed the statistical validator. Rejected/caveated work never becomes
-   reusable "truth" — a memory of mistakes is worse than no memory.
+1. WRITE ONLY VALIDATED RESULTS. A sub-result enters memory only if EVERY claim
+   about it, and about the steps it was computed from, passed the statistical
+   validator. Rejected/caveated work never becomes reusable "truth" — a memory of
+   mistakes is worse than no memory.
 2. STALENESS GUARD = DATASET CONTENT HASH. Queries filter on the exact hash of
    the data files. A cached answer from *different* data isn't a cache hit,
    it's a wrong answer with confidence. Change one row -> the whole memory for
@@ -29,6 +30,29 @@ from analyst.graph.state import Artifact, MemoryHit, TaskSpec, ValidatedClaim
 
 DEFAULT_DIR = ".analyst_memory"
 RESULT_MAX_BYTES = 4000
+
+
+def _ancestors(dag: dict[str, TaskSpec], task_id: str) -> set[str]:
+    found: set[str] = set()
+    queue = list(dag[task_id].depends_on)
+    while queue:
+        current = queue.pop()
+        if current not in found and current in dag:
+            found.add(current)
+            queue.extend(dag[current].depends_on)
+    return found
+
+
+def open_memory() -> tuple["MemoryStore | None", str | None]:
+    """Open the default store, or return (None, reason).
+
+    Memory is an optional cache. A locked database or a missing embedding model must
+    cost the run its cache, not its answer.
+    """
+    try:
+        return MemoryStore(), None
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
 
 
 class MemoryStore:
@@ -56,14 +80,16 @@ class MemoryStore:
         artifacts: dict[str, Artifact],
         claims: list[ValidatedClaim],
     ) -> int:
-        """Store sub-results whose claims PASSED validation. Returns count stored."""
+        """Store sub-results whose claims ALL passed validation. Returns count stored."""
+        questioned = {c.task_id for c in claims if c.verdict != "pass"}
+        passed = {c.task_id for c in claims} - questioned
         stored = 0
-        for c in claims:
-            if c.verdict != "pass":
-                continue
-            t, a = dag.get(c.task_id), artifacts.get(c.task_id)
+        for task_id in sorted(passed):
+            t, a = dag.get(task_id), artifacts.get(task_id)
             if not t or not a or a.outcome.result is None:
                 continue
+            if questioned & _ancestors(dag, task_id):
+                continue  # reuse would drop the caveat on the step it was built from
             payload = json.dumps(a.outcome.result)
             if len(payload) > RESULT_MAX_BYTES:
                 continue  # memory holds answers, not datasets

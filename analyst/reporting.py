@@ -85,7 +85,8 @@ def report_payload(run: dict) -> dict:
                           for i in _records(item.get("intervals"))],
             "effects": [_pick(e, "name value interpretation") for e in _records(item.get("effects"))],
             "test": _pick(item.get("test"), "name statistic p_value alternative null_value "
-                          "alpha significant") if item.get("test") is not None else None,
+                          "alpha significant adjusted_p_value significant_adjusted "
+                          "family_size") if item.get("test") is not None else None,
             "diagnostics": _pick(item.get("diagnostics"), "standardization direction reference_weights "
                                  "crude_rates adjusted_rates stratum_rates crude_ranking adjusted_ranking "
                                  "ranking_reversal winner_reversal simpson_reversal simpson_pairs"),
@@ -229,8 +230,13 @@ def render_report(payload: dict) -> str:
                  _table(["Effect", "Value", "Interpretation"], [
                      [e.get(k) for k in ("name", "value", "interpretation")] for e in item["effects"]])]
         if item["test"]:
-            body.append(_table(["Test", "Statistic", "p-value", "Alternative", "Alpha"], [
-                [item["test"].get(k) for k in ("name", "statistic", "p_value", "alternative", "alpha")]]))
+            columns = [("Test", "name"), ("Statistic", "statistic"), ("p-value", "p_value")]
+            if item["test"].get("adjusted_p_value") is not None:
+                columns += [("Holm-adjusted p", "adjusted_p_value"),
+                            ("Tests in analysis", "family_size")]
+            columns += [("Alternative", "alternative"), ("Alpha", "alpha")]
+            body.append(_table([header for header, _ in columns], [
+                [item["test"].get(key) for _, key in columns]]))
         body.append('</article>')
     for item in payload["predictive_evidence"]:
         body += [f'<article><h3>{_e(item.get("request_id"))} · {_e(item.get("status"))}</h3>',

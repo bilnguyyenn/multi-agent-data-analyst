@@ -28,24 +28,35 @@ from langgraph.types import Send
 from analyst.agents.council import SPECIALISTS, adjudicate, analyze
 from analyst.agents.critic import review
 from analyst.agents.executor import run_task
-from analyst.agents.planner import PlanError, make_plan, make_replan
+from analyst.agents.planner import (
+    MAX_PLAN_ATTEMPTS,
+    PlanError,
+    is_cyclic,
+    make_plan,
+    make_replan,
+)
 from analyst.agents.validator import validate
 from analyst.followups import question_with_context
 from analyst.graph.risk import assess_council_risk
 from analyst.graph.scheduler import cascade_failures, ready_set
 from analyst.graph.state import (
     AnalysisState,
+    Artifact,
     Budgets,
     CouncilDecision,
     CouncilMode,
+    ExecutionOutcome,
+    RejectedResult,
     TaskSpec,
 )
 from analyst.llm.client import LLMClient
+from analyst.llm.parsing import clip
 from analyst.modeling.engine import evaluate_modeling_artifacts
 from analyst.sandbox.runner import SandboxRunner
 from analyst.stats.engine import evaluate_artifacts
 
 FEEDBACK_TAIL = 800
+UNLABELLED_RESULT_CHARS = 1500
 CONFOUNDING_TERMS = (
     "confound", "mix", "composition", "simpson", "stratif", "complexity", "material",
 )
@@ -65,6 +76,73 @@ def _descendants_including(dag: dict[str, TaskSpec], root_id: str) -> set[str]:
                 affected.add(task.id)
                 changed = True
     return affected
+
+
+def _recompute(
+    dag: dict[str, TaskSpec],
+    artifacts: dict[str, Artifact],
+    rejected: dict[str, tuple[str, str]],  # task id -> (executor feedback, short reason)
+) -> dict:
+    """State update that reruns rejected tasks AND everything computed from them.
+
+    Rerunning only the rejected task would leave later steps, usually the one that
+    states the answer, holding numbers derived from the value just thrown away.
+    """
+    updates: dict[str, TaskSpec] = {}
+    outdated: set[str] = set()  # computed from a rejected input, so not safe to restore
+    for root in rejected:
+        affected = _descendants_including(dag, root)
+        outdated |= affected - {root}
+        for task_id in affected:
+            task = dag[task_id]
+            feedback = (
+                rejected[task_id][0] if task_id in rejected
+                else f"Recompute because upstream task {root} changed."
+            )
+            updates[task_id] = task.model_copy(update={
+                "status": "pending",
+                "feedback": feedback,
+                "attempts": 0,  # new work; the number of recomputes is budgeted separately
+                # Reusing the remembered result again would return the rejected value.
+                "kind": "python" if task.kind == "reuse" else task.kind,
+                "reuse_of": None,
+            })
+    return {
+        "dag": updates,
+        "rejected_results": {
+            **{task_id: None for task_id in updates},
+            **{
+                task_id: RejectedResult(artifact=artifacts[task_id], reason=reason)
+                for task_id, (_, reason) in rejected.items()
+                if task_id not in outdated and task_id in artifacts
+                and artifacts[task_id].outcome.status == "ok"
+            },
+        },
+    }
+
+
+def _result_lines(task: TaskSpec, result: Any) -> list[str]:
+    """Render one task result. Generated code does not always follow the answer/data
+    shape, and by this point the work is paid for: label it rather than lose it."""
+    if isinstance(result, dict) and result.get("answer"):
+        lines = [str(result["answer"])]
+        if result.get("data") is not None:
+            lines.append(f"  data: {result['data']}")
+        return lines
+    if isinstance(result, dict) and result.get("data") is not None:
+        result = result["data"]
+    return [f"{task.goal}: {clip(json.dumps(result, default=str), UNLABELLED_RESULT_CHARS)}"]
+
+
+def finished_results(state: AnalysisState) -> list[str]:
+    """Results of completed steps, for a run that stopped before it could finalize."""
+    artifacts = state.get("artifacts", {})
+    return [
+        line
+        for task in state.get("dag", {}).values()
+        if task.status == "done" and task.id in artifacts
+        for line in _result_lines(task, artifacts[task.id].outcome.result)
+    ]
 
 
 def _validator_retry_feedback(note: str) -> str:
@@ -123,21 +201,27 @@ def build_graph(
                                      state["dataset"].content_hash)
 
     def retrieve_memory(state: AnalysisState) -> dict:
-        hits = memory.query(analysis_question(state), state["dataset"].content_hash)
+        try:
+            hits = memory.query(analysis_question(state), state["dataset"].content_hash)
+        except Exception as exc:  # optional cache: never worth failing the analysis for
+            return {"memory_hits": [], "events": [_ev("memory", error=str(exc)[:300])]}
         return {
             "memory_hits": hits,
             "events": [_ev("memory", hits=[(h.id, h.similarity) for h in hits])],
         }
 
     def update_memory(state: AnalysisState) -> dict:
-        stored = memory.store_run(
-            run_id=state["run_id"],
-            question=analysis_question(state),
-            dataset_hash=state["dataset"].content_hash,
-            dag=state.get("dag", {}),
-            artifacts=state.get("artifacts", {}),
-            claims=state.get("claims", []),
-        )
+        try:
+            stored = memory.store_run(
+                run_id=state["run_id"],
+                question=analysis_question(state),
+                dataset_hash=state["dataset"].content_hash,
+                dag=state.get("dag", {}),
+                artifacts=state.get("artifacts", {}),
+                claims=state.get("claims", []),
+            )
+        except Exception as exc:  # the answer already exists; losing it here helps nobody
+            return {"events": [_ev("memory", error=str(exc)[:300])]}
         return {"events": [_ev("memory", stored=stored)]}
 
     def plan(state: AnalysisState) -> dict:
@@ -149,6 +233,12 @@ def build_graph(
                     llm, analysis_question(state), state["dataset"],
                     rejected, req["reason"], known_ids=set(state["dag"]),
                 )
+                if is_cyclic({**state["dag"], **updates}):
+                    # A cycle never becomes ready, so it would silently never run.
+                    updates = {
+                        tid: t.model_copy(update={"depends_on": rejected[tid].depends_on})
+                        for tid, t in updates.items()
+                    }
             except PlanError as e:
                 # Fail-open: keep the original (executed) results, but the
                 # objection survives into the final answer as a caveat.
@@ -170,21 +260,30 @@ def build_graph(
                 "events": [_ev("plan", replan=True, tasks=list(updates), **usage)],
             }
 
-        try:
-            dag, usage = make_plan(
-                llm, analysis_question(state), state["dataset"],
-                memory_hits=state.get("memory_hits"),
-            )
-        except PlanError as e:
-            return {
-                "dag": {},
-                "answer": f"Planning failed: {e}",
-                "events": [_ev("plan", error=str(e))],
-            }
+        events: list[dict] = []
+        feedback = None
+        for attempt in range(1, MAX_PLAN_ATTEMPTS + 1):
+            last = attempt == MAX_PLAN_ATTEMPTS
+            try:
+                dag, usage = make_plan(
+                    llm, analysis_question(state), state["dataset"],
+                    memory_hits=state.get("memory_hits"),
+                    feedback=feedback, allow_trim=last,
+                )
+                break
+            except PlanError as e:
+                feedback = str(e)[:FEEDBACK_TAIL]
+                events.append(_ev("plan", error=feedback, retrying=not last, **e.usage))
+        else:
+            return {"dag": {}, "answer": f"Planning failed: {feedback}", "events": events}
+        dropped = usage.pop("dropped", [])
         return {
             "dag": dag,
             "budgets": state.get("budgets") or Budgets(),
-            "events": [_ev("plan", tasks=list(dag), **usage)],
+            "objections": [
+                f"the plan was too long and these steps were not run: {', '.join(dropped)}"
+            ] if dropped else [],
+            "events": [*events, _ev("plan", tasks=list(dag), **usage)],
         }
 
     def schedule(state: AnalysisState) -> dict:
@@ -231,6 +330,8 @@ def build_graph(
             return "finalize"
         dag, artifacts = state["dag"], state.get("artifacts", {})
         hits = {h.id: h for h in state.get("memory_hits") or []}
+        rejected = state.get("rejected_results", {})
+        budgets = state.get("budgets") or Budgets()
         return [
             Send(
                 "execute_task",
@@ -241,6 +342,8 @@ def build_graph(
                         d: artifacts[d] for d in dag[tid].depends_on if d in artifacts
                     },
                     "memory": hits,
+                    "rejected": rejected.get(tid),
+                    "max_attempts": budgets.max_task_attempts,
                 },
             )
             for tid in dispatch
@@ -256,8 +359,6 @@ def build_graph(
             # it already passed both gates on identical data. Provenance is the
             # artifact's model field + the memory hit's run_id.
             hit = payload["memory"][task.reuse_of]
-            from analyst.graph.state import Artifact, ExecutionOutcome
-
             art = Artifact(
                 task_id=task.id,
                 code=f"# reused from run {hit.run_id} (memory {hit.id})",
@@ -275,6 +376,15 @@ def build_graph(
             llm, sandbox, task, payload["dataset"], payload["deps"],
             timeout_s=exec_timeout_s,
         )
+        event = _ev(
+            "execute",
+            task=task.id,
+            status=art.outcome.status,
+            duration_s=round(art.outcome.duration_s, 2),
+            model=art.model,
+            tokens=art.input_tokens + art.output_tokens,
+        )
+        rejected: RejectedResult | None = payload.get("rejected")
         if art.outcome.status == "ok":
             # With the critic on, a clean execution is necessary but not sufficient:
             # it goes to "review" and only the critic can promote it to "done".
@@ -282,7 +392,7 @@ def build_graph(
             updated = task.model_copy(update={"status": new_status, "feedback": None})
         else:
             attempts = task.attempts + 1
-            if attempts <= (Budgets().max_task_attempts):
+            if attempts <= payload.get("max_attempts", Budgets().max_task_attempts):
                 feedback = (
                     f"Previous code:\n{art.code[-FEEDBACK_TAIL:]}\n\n"
                     f"Failure ({art.outcome.status}):\n{art.outcome.stderr[-FEEDBACK_TAIL:]}"
@@ -290,21 +400,26 @@ def build_graph(
                 updated = task.model_copy(
                     update={"status": "pending", "attempts": attempts, "feedback": feedback}
                 )
+            elif rejected is not None:
+                # The correction could not be computed. The disputed original with the
+                # objection attached tells the user more than no result at all.
+                return {
+                    "dag": {task.id: task.model_copy(update={
+                        "status": "done", "attempts": attempts, "feedback": None,
+                    })},
+                    "artifacts": {task.id: rejected.artifact},
+                    "objections": [
+                        f"{task.id}: a reviewer asked for a recomputation "
+                        f"({rejected.reason}), but it failed; the original result is shown"
+                    ],
+                    "events": [event],
+                }
             else:
                 updated = task.model_copy(update={"status": "failed", "attempts": attempts})
         return {
             "dag": {task.id: updated},
             "artifacts": {task.id: art},
-            "events": [
-                _ev(
-                    "execute",
-                    task=task.id,
-                    status=art.outcome.status,
-                    duration_s=round(art.outcome.duration_s, 2),
-                    model=art.model,
-                    tokens=art.input_tokens + art.output_tokens,
-                )
-            ],
+            "events": [event],
         }
 
     def critique(state: AnalysisState) -> dict:
@@ -407,6 +522,7 @@ def build_graph(
                         settled_artifacts, state["dataset"]
                     ),
                     "evidence_signature": _evidence_signature(settled_artifacts),
+                    "council_signature": _evidence_signature(settled_artifacts),
                 }
             )
         return out
@@ -493,21 +609,16 @@ def build_graph(
         tokens = decision.input_tokens + decision.output_tokens
 
         if decision.action == "recompute" and budgets.council_recomputes_left > 0:
-            affected = _descendants_including(state["dag"], decision.task_id)
-            updates: dict[str, TaskSpec] = {}
-            for task_id in affected:
-                task = state["dag"][task_id]
-                feedback = (
+            recompute = _recompute(state["dag"], state.get("artifacts", {}), {
+                decision.task_id: (
                     "The independent analysis council found a material disagreement.\n"
-                    f"Adjudicator instruction: {decision.instruction}"
-                    if task_id == decision.task_id
-                    else f"Recompute because upstream task {decision.task_id} changed."
-                )
-                updates[task_id] = task.model_copy(
-                    update={"status": "pending", "feedback": feedback}
-                )
+                    f"Adjudicator instruction: {decision.instruction}",
+                    decision.instruction,
+                ),
+            })
+            affected = recompute["dag"]
             return {
-                "dag": updates,
+                **recompute,
                 "budgets": budgets.model_copy(
                     update={
                         "council_recomputes_left": budgets.council_recomputes_left - 1
@@ -620,19 +731,16 @@ def build_graph(
 
         fails = [c for c in claims if c.verdict == "fail"]
         can_retry = budgets.validations_left > 0
-        updates: dict[str, TaskSpec] = {}
         if fails and can_retry:
+            notes: dict[str, list[str]] = {}
             for c in fails:
-                t = dag[c.task_id]
-                updates[t.id] = t.model_copy(
-                    update={
-                        "status": "pending",
-                        "feedback": _validator_retry_feedback(c.note),
-                    }
-                )
+                notes.setdefault(c.task_id, []).append(c.note or c.claim)
             # don't publish claims from a pass that triggered recomputation
             return {
-                "dag": updates,
+                **_recompute(dag, artifacts, {
+                    tid: (_validator_retry_feedback("; ".join(n)), "; ".join(n))
+                    for tid, n in notes.items()
+                }),
                 "budgets": budgets,
                 "statistical_evidence": statistical_evidence,
                 "predictive_evidence": predictive_evidence,
@@ -665,20 +773,45 @@ def build_graph(
         if state.get("answer"):  # e.g. planning already failed
             return {}
         dag, artifacts = state.get("dag", {}), state.get("artifacts", {})
+        done = {tid: t for tid, t in dag.items() if t.status == "done"}
         depended_on = {d for t in dag.values() for d in t.depends_on}
+        used = {d for t in done.values() for d in t.depends_on}
         lines = []
-        for t in dag.values():
-            if t.status == "done" and t.id not in depended_on:
-                r = artifacts[t.id].outcome.result or {}
-                lines.append(f"{r.get('answer', '(no answer field)')}")
-                if r.get("data") is not None:
-                    lines.append(f"  data: {r['data']}")
+        for t in done.values():
+            if t.id not in depended_on:
+                lines.extend(_result_lines(t, artifacts[t.id].outcome.result))
         failed = [t.id for t in dag.values() if t.status == "failed"]
         if failed:
             lines.append(f"[!] Unresolved sub-tasks (budget exhausted): {failed}")
-        decisions = state.get("council_decisions") or []
+        unfinished = [t.id for t in dag.values() if t.status not in ("done", "failed")]
+        if unfinished:
+            lines.append(f"[!] Sub-tasks not run (step budget exhausted): {unfinished}")
+        # Finished steps whose consumer never completed would otherwise vanish.
+        partial = [t for t in done.values() if t.id in depended_on and t.id not in used]
+        if partial:
+            lines.append("[!] Partial results from the steps that did finish:")
+            for t in partial:
+                lines.extend(
+                    f"  {line}" for line in _result_lines(t, artifacts[t.id].outcome.result)
+                )
+        decisions = list(state.get("council_decisions") or [])
+        outdated: list[CouncilDecision] = []
+        if decisions and state.get("council_signature") != _evidence_signature(
+            {tid: artifacts[tid] for tid in done if tid in artifacts}
+        ):
+            # The validator ordered a recomputation after the council had finished.
+            # Another council round costs 3-4 calls; say what it reviewed instead.
+            outdated = [decisions[-1].model_copy(update={
+                "status": "caveat",
+                "dissent": [
+                    *decisions[-1].dissent,
+                    "The results were recomputed after this council review; this "
+                    "conclusion describes the earlier version.",
+                ],
+                "input_tokens": 0, "output_tokens": 0,
+            })]
         if decisions:
-            decision: CouncilDecision = decisions[-1]
+            decision: CouncilDecision = (outdated or decisions)[-1]
             lines.append("")
             lines.append(
                 f"[council: {decision.status}] {decision.conclusion}"
@@ -704,6 +837,11 @@ def build_graph(
                         for effect in item.effects
                     )
                     lines.append(f"    effects: {effects}")
+                if item.test is not None and item.test.adjusted_p_value is not None:
+                    lines.append(
+                        f"    Holm-adjusted p={item.test.adjusted_p_value:.4g} "
+                        f"across {item.test.family_size} tests in this analysis"
+                    )
                 if item.warnings:
                     lines.extend(f"    warning: {warning}" for warning in item.warnings)
         predictive_evidence = state.get("predictive_evidence") or {}
@@ -727,7 +865,11 @@ def build_graph(
             lines.extend(f"  - {o}" for o in objections)
         if not lines:
             lines.append("No sub-task produced a result.")
-        return {"answer": "\n".join(lines), "events": [_ev("finalize")]}
+        return {
+            "answer": "\n".join(lines),
+            "council_decisions": outdated,
+            "events": [_ev("finalize")],
+        }
 
     # ---- wiring -----------------------------------------------------------
 

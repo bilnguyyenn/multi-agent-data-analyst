@@ -141,3 +141,16 @@ def test_cli_does_not_replace_existing_output_on_invalid_input(tmp_path):
 
     assert main(["export-report", str(source), "--out", str(output)]) == 1
     assert output.read_text() == "previous export"
+
+
+def test_report_shows_multiplicity_adjustment_only_when_there_is_one(run):
+    assert "Holm-adjusted p" not in render_report(report_payload(run))
+
+    run["statistical_evidence"][0]["test"] = {
+        "name": "exact binomial test", "statistic": 501, "p_value": 0.0411,
+        "alternative": "two-sided", "alpha": 0.05, "significant": True,
+        "adjusted_p_value": 0.1234, "significant_adjusted": False, "family_size": 3}
+    payload = report_payload(run)
+    assert payload["statistical_evidence"][0]["test"]["adjusted_p_value"] == 0.1234
+    page = render_report(payload)
+    assert "Holm-adjusted p" in page and "0.1234" in page

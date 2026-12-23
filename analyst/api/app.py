@@ -8,7 +8,8 @@ Two execution paths, chosen by env:
 
 WebSocket contract: on connect, the client first receives REPLAYED history from the
 run store (late joiners and reconnects see the whole story), then live events until
-"stream_end". Streaming is UX; the store is truth.
+"stream_end". Streaming is UX; the store is truth: while no event arrives, the stream
+re-reads the store, so a lost message or a dead worker cannot leave a client waiting.
 
 Run it:  ANALYST_DEV_INPROCESS=1 uvicorn analyst.api.app:app --reload
 """
@@ -19,6 +20,7 @@ import csv
 import json
 import os
 import shutil
+import time
 import uuid
 from io import StringIO
 from pathlib import Path
@@ -49,14 +51,16 @@ bus = make_event_bus()
 
 MAX_DATASET_FILES = 12
 MAX_DATASET_BYTES = 20 * 1024 * 1024
+ACTIVE = ("queued", "running")
+STREAM_CHECK_S = 5.0  # how long a silent stream waits before re-reading the store
 
 
 class CreateRun(BaseModel):
-    question: str
+    question: str = Field(min_length=1, max_length=4000)
     data_dir: str = "data/sample"
     provider: str | None = None
     sandbox: str | None = None
-    timeout: int = 60
+    timeout: int = Field(default=60, ge=1, le=600)
     # The end-to-end ablation found that the critic added no accuracy and produced
     # false alarms on half of sound analyses. Keep it available for experiments,
     # but ship the evidence-backed path by default.
@@ -65,6 +69,13 @@ class CreateRun(BaseModel):
     no_council: bool = False
     council_mode: Literal["off", "adaptive", "always"] = "off"
     no_memory: bool = False
+
+    @field_validator("question")
+    @classmethod
+    def meaningful_question(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("enter a question")
+        return value.strip()
 
 
 class DatasetFile(BaseModel):
@@ -181,6 +192,8 @@ async def _start_run(question: str, data_dir: str, options: dict):
                      followup_context=options["followup_context"])
 
     if os.environ.get("ANALYST_DEV_INPROCESS"):
+        # This process does the work, so the run dies with it; see _load_run.
+        store.update(run_id, owner_pid=os.getpid())
         loop = asyncio.get_running_loop()
 
         def publish(event: dict) -> None:  # worker thread -> event loop, safely
@@ -193,27 +206,76 @@ async def _start_run(question: str, data_dir: str, options: dict):
     else:
         from arq import create_pool
         from arq.connections import RedisSettings
+        from redis.exceptions import RedisError
 
-        pool = await create_pool(
-            RedisSettings.from_dsn(os.environ.get("REDIS_URL", "redis://localhost:6379"))
-        )
-        await pool.enqueue_job("run_analysis", run_id, question, data_dir, options)
-        await pool.aclose()
+        try:
+            pool = await create_pool(
+                RedisSettings.from_dsn(os.environ.get("REDIS_URL", "redis://localhost:6379"))
+            )
+            await pool.enqueue_job("run_analysis", run_id, question, data_dir, options)
+            await pool.aclose()
+        except (RedisError, OSError, asyncio.TimeoutError) as exc:
+            message = ("the job queue (Redis) is not reachable; start it, or set "
+                       "ANALYST_DEV_INPROCESS=1 to run without a queue")
+            store.update(run_id, status="error", finished_at=time.time(),
+                         answer=f"run not started: {message}")
+            raise HTTPException(503, message) from exc
 
     return {"run_id": run_id, "status": "queued"}
 
 
+def _process_is_gone(pid: int | None) -> bool:
+    if pid is None or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)  # signal 0 only checks that the process exists
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def _load_run(run_id: str) -> dict | None:
+    """Read a run, first closing one whose server process stopped underneath it.
+    Nothing will ever finish such a run, and clients would wait on it forever."""
+    run = store.read(run_id)
+    if run and run["status"] in ACTIVE and _process_is_gone(run.get("owner_pid")):
+        store.update(run_id, status="error", finished_at=time.time(),
+                     answer="run interrupted: the server stopped before this analysis "
+                            "finished. Ask the question again to rerun it.")
+        run = store.read(run_id)
+    return run
+
+
 @app.get("/runs")
 async def list_runs():
-    return store.list_runs()
+    return [
+        {**run, "status": (_load_run(run["run_id"]) or run)["status"]}
+        if run["status"] in ACTIVE else run
+        for run in store.list_runs()
+    ]
 
 
 @app.get("/runs/{run_id}")
 async def get_run(run_id: str):
-    run = store.read(run_id)
+    run = _load_run(run_id)
     if run is None:
         raise HTTPException(404, f"no run {run_id}")
     return run
+
+
+@app.post("/runs/{run_id}/cancel", status_code=202)
+async def cancel_run(run_id: str):
+    """Stop spending on a run. It takes effect between steps: a model call or sandbox
+    already in progress completes first, and finished steps are kept."""
+    run = _load_run(run_id)
+    if run is None:
+        raise HTTPException(404, f"no run {run_id}")
+    if run["status"] not in ACTIVE:
+        raise HTTPException(409, f"this run already ended ({run['status']})")
+    store.update(run_id, cancel_requested=True)
+    return {"run_id": run_id, "status": "stopping"}
 
 
 @app.get("/runs/{run_id}/report")
@@ -238,21 +300,37 @@ async def export_run_report(run_id: str, format: Literal["html", "json"] = "html
     )
 
 
+def _event_key(event: dict) -> str:
+    return json.dumps(event, sort_keys=True, default=str)
+
+
 @app.websocket("/runs/{run_id}/stream")
 async def stream_run(ws: WebSocket, run_id: str):
-    run = store.read(run_id)
-    if run is None:
+    if _load_run(run_id) is None:
         await ws.close(code=4404)
         return
     await ws.accept()
     try:
-        # 1) replay: everything that already happened
-        await ws.send_json({"type": "replay", "run": run})
-        if run["status"] in ("done", "error"):
+        # Listen BEFORE reading history. In the other order, a run that ended in
+        # between was never announced, and the client waited forever.
+        async with bus.listen(run_id) as next_event:
+            run = _load_run(run_id)
+            await ws.send_json({"type": "replay", "run": run})
+            # The overlap can deliver an event twice: once replayed, once live.
+            replayed = {_event_key(e) for e in run["events"]}
+            while run["status"] in ACTIVE:
+                event = await next_event(STREAM_CHECK_S)
+                if event is None:
+                    run = _load_run(run_id) or run
+                    if run["status"] not in ACTIVE:
+                        await ws.send_json({"type": "replay", "run": run})
+                    continue
+                if event.get("type") == "node_update":
+                    event = {**event, "new_events": [
+                        e for e in event["new_events"] if _event_key(e) not in replayed]}
+                await ws.send_json(event)
+                if event.get("type") == "stream_end":
+                    return
             await ws.send_json({"type": "stream_end"})
-            return
-        # 2) live: until the runner says stream_end
-        async for event in bus.subscribe(run_id):
-            await ws.send_json(event)
     except WebSocketDisconnect:
         pass

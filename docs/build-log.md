@@ -442,3 +442,47 @@ JSON/Postgres persistence, CLI JSON/final reports, WebSocket replay, and a React
 model panel. Tests cover classification/regression, baseline improvement, bootstrap
 intervals, model selection, temporal/group isolation, joins, leakage failures,
 artifact collection, and graph-to-final-answer integration.
+
+## Reliability pass · 2026-12-22
+
+A review of the existing system, reproducing each problem before changing it. No new
+agents, services, or dependencies.
+
+**Results that were wrong or looked more certain than they were**
+
+- When the validator rejected a task, only that task was recomputed. Later tasks kept
+  numbers derived from the rejected one, so an answer could contradict its own
+  corrected input. The whole downstream subtree now reruns.
+- An unreadable or empty validator reply counted as "pass" and could enter memory. It
+  is now a caveat, and memory requires every claim about a result and its inputs to
+  pass.
+- 2x2 Cramer's V was computed from the continuity-corrected statistic (0.1285 where
+  SciPy gives 0.1366). Standardized rates with no events reported a zero-width
+  interval. Chi-square accepted rates in place of counts.
+- Several tests in one analysis had no multiplicity correction. Holm-adjusted
+  p-values are now reported beside the raw ones.
+- One missing foreign key made every valid key in that column look like an orphan,
+  and ISO dates mixed with ISO timestamps were reported as invalid.
+
+**Sandbox boundary**
+
+- `result.json` could be a symlink, which made the host read the file it pointed to.
+  It must now be a regular file and is opened without following links.
+- Output was buffered without a limit; it is now bounded while it is read, keeping the
+  end of a traceback.
+- A container outlived a server that was killed mid-run, because only the server
+  enforced the time limit. The container now has its own.
+
+**Runs that lost work or never ended**
+
+- Unusable plans, dropped provider connections, and memory failures ended the run or
+  discarded a finished answer. Each now has a bounded retry or a visible fallback.
+- A run that finished while a browser was connecting could leave it waiting forever.
+  Runs can be stopped, a dead server's runs are marked as interrupted, and the
+  browser reconnects.
+- `ask --json` wrote claims as text, so caveats disappeared from exported reports.
+
+**Verification.** Scripted model replies throughout, at no cost: the Python suite, the
+offline evidence checks run by CI, sandbox attacks against real containers, and the
+browser interface including Stop and killing the server mid-run. Live-model accuracy,
+the Redis/Postgres deployment, and the full Compose stack were not rerun.

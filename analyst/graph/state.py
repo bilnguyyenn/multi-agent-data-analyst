@@ -94,7 +94,11 @@ class HypothesisTest(BaseModel):
     alternative: Literal["two-sided", "less", "greater"] = "two-sided"
     null_value: Optional[float] = None
     alpha: float = Field(default=0.05, gt=0.0, lt=1.0)
-    significant: bool
+    significant: bool  # unadjusted: this test considered on its own
+    # Set only when a run contains several distinct tests (Holm step-down).
+    adjusted_p_value: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    significant_adjusted: Optional[bool] = None
+    family_size: int = 1
 
 
 class StatisticalEvidence(BaseModel):
@@ -259,6 +263,13 @@ class Artifact(BaseModel):
     output_tokens: int = 0
 
 
+class RejectedResult(BaseModel):
+    """A usable result a reviewer sent back, kept in case its recomputation fails."""
+
+    artifact: Artifact
+    reason: str
+
+
 class TableInfo(BaseModel):
     name: str
     path: str
@@ -416,6 +427,8 @@ class AnalysisState(TypedDict, total=False):
     dataset: DatasetManifest
     dag: Annotated[dict[str, TaskSpec], merge_dicts]
     artifacts: Annotated[dict[str, Artifact], merge_dicts]
+    # what to restore if a reviewer-ordered recomputation fails; None = nothing safe to restore
+    rejected_results: Annotated[dict[str, Optional[RejectedResult]], merge_dicts]
     verdicts: Annotated[dict[str, CriticVerdict], merge_dicts]  # latest per task
     claims: Annotated[list[ValidatedClaim], operator.add]  # validator output (phase c)
     statistical_evidence: dict[str, StatisticalEvidence]  # deterministic, replaced per pass
@@ -425,6 +438,7 @@ class AnalysisState(TypedDict, total=False):
     council_decisions: Annotated[list[CouncilDecision], operator.add]
     council_round: int
     council_complete: bool
+    council_signature: str  # fingerprint of the results the latest council round read
     council_routing: CouncilRoutingDecision
     memory_hits: list[MemoryHit]  # retrieved before planning (phase d)
     budgets: Budgets

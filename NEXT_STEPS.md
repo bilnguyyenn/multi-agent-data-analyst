@@ -105,7 +105,7 @@ in the React UI. Invalid/leaky specifications fail visibly.
 3. Repeat the selected council policy's original trap subset for a tighter
    confidence interval.
 4. Add survivorship-aware cohort reconstruction for historical fleet comparisons.
-5. Add multiple-comparison correction and power/equivalence analysis.
+5. Add power/equivalence analysis. (Completed: Holm multiple-comparison correction.)
 6. Add regression adjustment for continuous or high-cardinality confounders.
 7. Completed: a versioned predictive reliability suite covers baseline-relative
    signal recovery, no-signal/temporal-shift controls, entity/time splits, and

@@ -10,6 +10,7 @@ Run it:  arq analyst.api.worker.WorkerSettings
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 
 from arq.connections import RedisSettings
@@ -17,6 +18,8 @@ from arq.connections import RedisSettings
 from analyst.api.events import RedisEventBus
 from analyst.api.pgstore import make_run_store
 from analyst.api.runner import execute_run
+
+log = logging.getLogger(__name__)
 
 
 async def run_analysis(ctx: dict, run_id: str, question: str, data_dir: str,
@@ -26,7 +29,14 @@ async def run_analysis(ctx: dict, run_id: str, question: str, data_dir: str,
     loop = asyncio.get_running_loop()
 
     def publish(event: dict) -> None:
-        asyncio.run_coroutine_threadsafe(bus.publish(run_id, event), loop)
+        # Wait for each send: concurrent ones can overtake each other, and a
+        # "stream_end" that arrives before the answer closes the client too early.
+        try:
+            asyncio.run_coroutine_threadsafe(
+                bus.publish(run_id, event), loop
+            ).result(timeout=10)
+        except Exception as exc:  # live updates are a convenience; the store has it all
+            log.warning("could not publish %s for run %s: %s", event.get("type"), run_id, exc)
 
     # execute_run is synchronous (sandbox subprocesses, sync LLM calls) — run it in
     # a thread so this worker can heartbeat and accept concurrent jobs.

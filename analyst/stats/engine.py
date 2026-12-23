@@ -14,6 +14,9 @@ Supported request kinds:
 * ``two_mean``: two such groups (Welch inference + Hedges' g)
 * ``chi_square``: an r x c non-negative count matrix
 * ``stratified_proportion``: group x stratum successes/totals for direct standardization
+
+When one analysis contains several distinct tests, their p-values are also adjusted
+together (Holm step-down); see ``adjust_for_multiplicity``.
 """
 from __future__ import annotations
 
@@ -374,6 +377,39 @@ def _two_mean(task_id: str, request: StatisticalRequest) -> StatisticalEvidence:
     )
 
 
+def _standardized_margins(
+    group: str,
+    strata: list[str],
+    weights: dict[str, float],
+    cells: dict[tuple[str, str], StratifiedCell],
+    level: float,
+) -> tuple[float, float, bool]:
+    """Distances from a standardized rate down/up to its confidence limits.
+
+    The usual normal interval uses p(1-p)/n per stratum, which is exactly zero when a
+    stratum has no events (or only events). Such strata would claim perfect certainty
+    from, say, 0 of 25. If any stratum is in that position, combine Wilson limits
+    instead (MOVER, the same construction as the Newcombe interval above).
+    """
+    group_cells = {stratum: cells[(group, stratum)] for stratum in strata}
+    if all(0 < cell.successes < cell.n for cell in group_cells.values()):
+        critical = float(stats.norm.ppf(1 - (1 - level) / 2))
+        variance = sum(
+            weights[stratum] ** 2
+            * (cell.successes / cell.n) * (1 - cell.successes / cell.n) / cell.n
+            for stratum, cell in group_cells.items()
+        )
+        margin = critical * math.sqrt(variance)
+        return margin, margin, False
+    below = above = 0.0
+    for stratum, cell in group_cells.items():
+        rate = cell.successes / cell.n
+        wilson = _wilson(cell.successes, cell.n, level, stratum)
+        below += (weights[stratum] * (rate - wilson.lower)) ** 2
+        above += (weights[stratum] * (wilson.upper - rate)) ** 2
+    return math.sqrt(below), math.sqrt(above), True
+
+
 def _reference_weights(
     request: StatisticalRequest,
     strata: list[str],
@@ -497,7 +533,8 @@ def _stratified_proportion(
         )
 
     weights = _reference_weights(request, strata, cells)
-    critical = float(stats.norm.ppf(1 - (1 - request.confidence) / 2))
+    margins: dict[str, tuple[float, float]] = {}
+    interval_method = f"direct standardization ({request.standardization} weights)"
     crude_rates: dict[str, float] = {}
     adjusted_rates: dict[str, float] = {}
     stratum_rates: dict[str, dict[str, float]] = {}
@@ -523,22 +560,23 @@ def _stratified_proportion(
         }
         stratum_rates[group] = rates
         adjusted = sum(weights[stratum] * rates[stratum] for stratum in strata)
-        variance = sum(
-            weights[stratum] ** 2
-            * rates[stratum]
-            * (1 - rates[stratum])
-            / cells[(group, stratum)].n
-            for stratum in strata
+        below, above, used_wilson = _standardized_margins(
+            group, strata, weights, cells, request.confidence
         )
-        standard_error = math.sqrt(variance)
+        margins[group] = (below, above)
+        if used_wilson:
+            warnings.append(
+                f"{group} has a stratum with no events or only events; its interval "
+                "combines Wilson limits instead of assuming zero uncertainty there"
+            )
         adjusted_rates[group] = adjusted
         intervals.append(ConfidenceInterval(
             parameter=f"adjusted_rate:{group}",
             estimate=_round(adjusted),
-            lower=_round(max(0.0, adjusted - critical * standard_error)),
-            upper=_round(min(1.0, adjusted + critical * standard_error)),
+            lower=_round(max(0.0, adjusted - below)),
+            upper=_round(min(1.0, adjusted + above)),
             level=request.confidence,
-            method=f"direct standardization ({request.standardization} weights)",
+            method=interval_method + (", Wilson limits" if used_wilson else ""),
         ))
         effects.append(EffectSize(
             name=f"standardization change:{group}",
@@ -589,28 +627,16 @@ def _stratified_proportion(
         first, second = groups
         crude_difference = crude_rates[first] - crude_rates[second]
         adjusted_difference = adjusted_rates[first] - adjusted_rates[second]
-        first_variance = sum(
-            weights[stratum] ** 2
-            * stratum_rates[first][stratum]
-            * (1 - stratum_rates[first][stratum])
-            / cells[(first, stratum)].n
-            for stratum in strata
-        )
-        second_variance = sum(
-            weights[stratum] ** 2
-            * stratum_rates[second][stratum]
-            * (1 - stratum_rates[second][stratum])
-            / cells[(second, stratum)].n
-            for stratum in strata
-        )
-        difference_se = math.sqrt(first_variance + second_variance)
+        # Reduces to z * sqrt(var1 + var2) when both groups use the normal interval.
+        below = math.hypot(margins[first][0], margins[second][1])
+        above = math.hypot(margins[first][1], margins[second][0])
         intervals.append(ConfidenceInterval(
             parameter=f"adjusted_rate_difference:{first}-{second}",
             estimate=_round(adjusted_difference),
-            lower=_round(adjusted_difference - critical * difference_se),
-            upper=_round(adjusted_difference + critical * difference_se),
+            lower=_round(max(-1.0, adjusted_difference - below)),
+            upper=_round(min(1.0, adjusted_difference + above)),
             level=request.confidence,
-            method=f"direct standardization ({request.standardization} weights)",
+            method=interval_method,
         ))
         test, common_odds_ratio, cmh_warnings = _cmh_test(
             request, first, second, strata, cells
@@ -695,6 +721,10 @@ def _chi_square(task_id: str, request: StatisticalRequest) -> StatisticalEvidenc
         raise ValueError("chi_square requires at least a 2x2 counts matrix")
     if not np.isfinite(counts).all() or (counts < 0).any():
         raise ValueError("chi_square counts must be finite and non-negative")
+    if (counts != np.rint(counts)).any():
+        raise ValueError(
+            "chi_square needs whole-number counts, not rates, percentages, or averages"
+        )
     if len(request.rows) != counts.shape[0] or len(request.columns) != counts.shape[1]:
         raise ValueError("chi_square row/column labels must match the counts matrix")
     if (counts.sum(axis=0) == 0).any() or (counts.sum(axis=1) == 0).any():
@@ -705,7 +735,10 @@ def _chi_square(task_id: str, request: StatisticalRequest) -> StatisticalEvidenc
     )
     n = int(counts.sum())
     denominator = min(counts.shape[0] - 1, counts.shape[1] - 1)
-    cramers_v = math.sqrt(float(statistic) / (n * denominator))
+    # Yates' correction belongs to the 2x2 p-value. Carrying it into the effect size
+    # would understate the association, so V uses the uncorrected statistic.
+    uncorrected = float(((counts - expected) ** 2 / expected).sum())
+    cramers_v = min(1.0, math.sqrt(uncorrected / (n * denominator)))
     warnings = []
     low_expected = int((expected < 5).sum())
     if low_expected:
@@ -779,8 +812,45 @@ def evaluate_artifacts(artifacts: dict[str, Artifact]) -> dict[str, StatisticalE
             continue
         for index, raw in enumerate(requests):
             item = evaluate_request(task_id, raw, index)
-            key = f"{task_id}:{item.request_id}"
-            if key in evidence:
-                item.warnings.append("duplicate request id; later result replaced an earlier one")
-            evidence[key] = item
+            # Keep repeated ids apart: dropping one hides a test that was run.
+            base_id, copies = item.request_id, 1
+            while f"{task_id}:{item.request_id}" in evidence:
+                copies += 1
+                item.request_id = f"{base_id}_{copies}"
+            evidence[f"{task_id}:{item.request_id}"] = item
+    adjust_for_multiplicity(evidence)
     return evidence
+
+
+def adjust_for_multiplicity(evidence: dict[str, StatisticalEvidence]) -> None:
+    """Holm step-down adjustment across the distinct tests of one analysis, in place.
+
+    Twenty true null hypotheses yield one p < 0.05 on average, so a "significant"
+    result found among many tests is weaker evidence than its own p-value says. Holm
+    controls the chance of any false positive without assuming independent tests.
+    Unadjusted values stay in place next to the adjusted ones.
+    """
+    # A step that repeats its input's test reports the same hypothesis, not a new one.
+    families: dict[tuple, list[StatisticalEvidence]] = {}
+    for item in evidence.values():
+        if item.test is not None:
+            test = item.test
+            identity = (test.name, test.statistic, test.p_value, test.alternative,
+                        test.null_value, item.sample_size)
+            families.setdefault(identity, []).append(item)
+    total = len(families)
+    if total < 2:
+        return
+    ordered = sorted(families.values(), key=lambda items: items[0].test.p_value)
+    adjusted = 0.0
+    for rank, items in enumerate(ordered):
+        adjusted = max(adjusted, min(1.0, (total - rank) * items[0].test.p_value))
+        for item in items:
+            item.test.adjusted_p_value = _round(adjusted)
+            item.test.family_size = total
+            item.test.significant_adjusted = adjusted < item.test.alpha
+            if item.test.significant and not item.test.significant_adjusted:
+                item.warnings.append(
+                    f"not significant after Holm correction for {total} tests in this "
+                    f"analysis (adjusted p={adjusted:.4g}); treat as exploratory"
+                )

@@ -14,8 +14,13 @@ successful call reusable, which is how a 1K-requests/day budget stays comfortabl
 """
 from __future__ import annotations
 
+import math
 import os
+import re
+import threading
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import httpx
 
@@ -24,6 +29,7 @@ from analyst.llm.client import DailyQuotaExhausted, LLMResponse
 
 DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
 MAX_429_RETRIES = 4
+MAX_TRANSPORT_RETRIES = 2  # each attempt may already have waited out a full timeout
 
 
 def _is_daily_quota(resp) -> bool:
@@ -37,10 +43,20 @@ def _is_daily_quota(resp) -> bool:
 def _retry_wait(resp, attempt: int) -> float:
     """Prefer the provider's own guidance: retry-after header, or Google's
     retryDelay inside the 429 body ('retryDelay': '37s'). Fall back to backoff."""
-    if resp.headers.get("retry-after"):
-        return float(resp.headers["retry-after"])
-    import re
-
+    header = resp.headers.get("retry-after")
+    if header:
+        try:
+            seconds = float(header)
+        except ValueError:
+            try:  # the standard also allows an HTTP date
+                when = parsedate_to_datetime(header)
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=timezone.utc)
+                seconds = (when - datetime.now(timezone.utc)).total_seconds()
+            except ValueError:
+                seconds = math.nan
+        if math.isfinite(seconds):
+            return max(0.0, seconds)
     m = re.search(r'retryDelay[\'"]?\s*:\s*[\'"]?(\d+)', resp.text or "")
     if m:
         return float(m.group(1)) + 1
@@ -56,7 +72,8 @@ class HostedClient:
         # Client-side pacing: gliding at the provider's RPM limit beats slamming
         # into 429 storms and backoff roulette. E.g. Gemini free = 15 RPM -> 4.5s.
         self.min_interval = float(os.environ.get("ANALYST_HOSTED_MIN_INTERVAL_S", 0))
-        self._last_request = 0.0
+        self._next_request = 0.0
+        self._pace_lock = threading.Lock()  # executors and council members run in parallel
         self.api_key = os.environ.get("ANALYST_HOSTED_API_KEY")
         if not self.api_key:
             raise RuntimeError(
@@ -65,6 +82,15 @@ class HostedClient:
             )
         self.timeout = routing.limits.get("request_timeout_s", 120)
         self.max_tokens = routing.limits.get("max_output_tokens", 2048)
+
+    def _pace(self) -> None:
+        """Reserve the next slot under the lock, then wait outside it."""
+        if not self.min_interval:
+            return
+        with self._pace_lock:
+            start = max(time.monotonic(), self._next_request)
+            self._next_request = start + self.min_interval
+        time.sleep(max(0.0, start - time.monotonic()))
 
     def complete(self, *, role: str, system: str, user: str) -> LLMResponse:
         model = self.routing.model_for(role, "hosted")
@@ -78,16 +104,23 @@ class HostedClient:
             "temperature": 0.2,
         }
         headers = {"Authorization": f"Bearer {self.api_key}"}
-        if self.min_interval:
-            wait = self.min_interval - (time.monotonic() - self._last_request)
-            if wait > 0:
-                time.sleep(wait)
-            self._last_request = time.monotonic()
+        self._pace()
         for attempt in range(MAX_429_RETRIES + 1):
-            resp = httpx.post(
-                f"{self.base_url}/chat/completions",
-                json=payload, headers=headers, timeout=self.timeout,
-            )
+            try:
+                resp = httpx.post(
+                    f"{self.base_url}/chat/completions",
+                    json=payload, headers=headers, timeout=self.timeout,
+                )
+            except httpx.TransportError as exc:
+                # A dropped connection used to end the whole analysis, finished steps
+                # included. It is as transient as a 5xx.
+                if attempt < MAX_TRANSPORT_RETRIES:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise RuntimeError(
+                    f"could not reach {self.base_url} (model {model}) after "
+                    f"{attempt + 1} attempts: {type(exc).__name__}: {exc}"
+                ) from exc
             # Per-day quota won't clear until midnight Pacific — retrying is pure
             # waste (240s per call x every remaining question). Fail the run fast.
             if resp.status_code == 429 and _is_daily_quota(resp):
@@ -109,10 +142,19 @@ class HostedClient:
                     f"HTTP {resp.status_code} from {self.base_url} "
                     f"(model {model}): {resp.text[:600]}"
                 )
-            data = resp.json()
-            usage = data.get("usage", {})
+            try:
+                data = resp.json()
+                message = data["choices"][0]["message"]
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                raise RuntimeError(
+                    f"unexpected response from {self.base_url} (model {model}): "
+                    f"{resp.text[:300]}"
+                ) from exc
+            usage = data.get("usage") or {}
             return LLMResponse(
-                text=data["choices"][0]["message"]["content"],
+                # null when a reasoning model spends its whole budget thinking; callers
+                # already treat unparseable text as a retryable model failure
+                text=message.get("content") or "",
                 model=model,
                 input_tokens=usage.get("prompt_tokens", 0),
                 output_tokens=usage.get("completion_tokens", 0),

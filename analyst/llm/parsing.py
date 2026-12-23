@@ -17,6 +17,14 @@ class ModelOutputError(ValueError):
     pass
 
 
+def clip(text: str, limit: int) -> str:
+    """Bound prompt text and SAY so. A silent cut reads as incomplete or wrong work:
+    reviewers then object to missing numbers that the full result actually contains."""
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]} ... [shortened for review: {limit} of {len(text)} characters shown]"
+
+
 def extract_json(text: str) -> Any:
     start = text.find("{")
     while start != -1:

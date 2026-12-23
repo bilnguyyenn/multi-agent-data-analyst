@@ -8,9 +8,10 @@ after every superstep, so each publish carries a consistent snapshot of task
 statuses — the UI never has to reassemble partial updates.
 
 Event protocol (one JSON object per message):
-  {"type": "status",      "status": "running|done|error"}
+  {"type": "status",      "status": "running|done|error|cancelled"}
   {"type": "node_update", "tasks": [...], "new_events": [...]}
-  {"type": "answer",      "answer": str, "claims": [...]}
+  {"type": "answer",      "answer": str, "claims": [...], "usage": {...}}
+                          (also sent for error/cancelled, with whatever had finished)
   {"type": "stream_end"}
 """
 from __future__ import annotations
@@ -23,11 +24,16 @@ from typing import Callable
 from analyst.api.runstore import RunStore
 from analyst.data import build_manifest
 from analyst.followups import FollowupContext
-from analyst.graph.control_loop import build_graph
+from analyst.graph.control_loop import build_graph, finished_results
 from analyst.graph.state import Budgets
 from analyst.llm.client import make_client
 from analyst.reporting import dataset_provenance
 from analyst.sandbox.runner import make_runner
+from analyst.usage import usage_summary
+
+
+class RunCancelled(Exception):
+    pass
 
 
 def _tasks_snapshot(dag: dict) -> list[dict]:
@@ -67,6 +73,29 @@ def _quality_snapshot(state: dict) -> dict | None:
     return report.model_dump() if report is not None else None
 
 
+def _outcome(state: dict) -> dict:
+    """Everything worth keeping about a run, whether or not it reached the end."""
+    council_findings, council_decisions, council_routing = _council_snapshot(state)
+    return {
+        "claims": [c.model_dump() for c in state.get("claims", [])],
+        "council_findings": council_findings,
+        "council_decisions": council_decisions,
+        "council_routing": council_routing,
+        "statistical_evidence": _statistics_snapshot(state),
+        "predictive_evidence": _predictive_snapshot(state),
+        "data_quality_report": _quality_snapshot(state),
+        "usage": usage_summary(state.get("events", [])),
+    }
+
+
+def _stopped_answer(reason: str, state: dict) -> str:
+    finished = finished_results(state)
+    if not finished:
+        return reason
+    return "\n".join([reason, "", "Steps that finished before that (not validated):",
+                      *(f"  {line}" for line in finished)])
+
+
 def execute_run(
     run_id: str,
     question: str,
@@ -77,8 +106,24 @@ def execute_run(
 ) -> None:
     """Synchronous; callers wrap it in a thread (dev mode) or arq job (prod).
     `publish` must be thread-safe for the caller's event loop."""
+    final: dict = {}
+    started = time.time()
+
+    def check_cancelled() -> None:
+        if (store.read(run_id) or {}).get("cancel_requested"):
+            raise RunCancelled
+
+    def finish(status: str, answer: str) -> None:
+        outcome = _outcome(final)
+        outcome["usage"]["duration_s"] = round(time.time() - started, 1)
+        dag = {t["id"]: t for t in _tasks_snapshot(final.get("dag", {}))}
+        store.update(run_id, status=status, finished_at=time.time(), answer=answer,
+                     dag=dag, **outcome)
+        publish({"type": "answer", "answer": answer, **outcome})
+
     try:
-        store.update(run_id, status="running", started_at=time.time())
+        check_cancelled()
+        store.update(run_id, status="running", started_at=started)
         publish({"type": "status", "status": "running"})
 
         dataset = build_manifest(data_dir)
@@ -95,9 +140,12 @@ def execute_run(
         sandbox = make_runner(options.get("sandbox"))
         memory = None
         if not options.get("no_memory"):
-            from analyst.memory.store import MemoryStore
+            from analyst.memory.store import open_memory
 
-            memory = MemoryStore()
+            memory, problem = open_memory()
+            if problem:
+                store.append_event(run_id, {
+                    "ts": time.time(), "node": "memory", "error": problem[:300]})
         graph = build_graph(
             llm, sandbox,
             exec_timeout_s=options.get("timeout", 60),
@@ -119,7 +167,6 @@ def execute_run(
         if context is not None:
             initial["followup_context"] = context
         seen_events = 0
-        final = None
         for state in graph.stream(initial, stream_mode="values",
                                   config={"recursion_limit": 120}):
             final = state
@@ -129,9 +176,12 @@ def execute_run(
             for e in new:
                 store.append_event(run_id, e)
             council_findings, council_decisions, council_routing = _council_snapshot(state)
+            tasks = _tasks_snapshot(state.get("dag", {}))
+            # Saved as it changes, so a client that reconnects mid-run sees the graph.
+            store.update(run_id, dag={t["id"]: t for t in tasks})
             publish({
                 "type": "node_update",
-                "tasks": _tasks_snapshot(state.get("dag", {})),
+                "tasks": tasks,
                 "new_events": new,
                 "council_findings": council_findings,
                 "council_decisions": council_decisions,
@@ -140,37 +190,16 @@ def execute_run(
                 "predictive_evidence": _predictive_snapshot(state),
                 "data_quality_report": _quality_snapshot(state),
             })
+            if not state.get("answer"):  # once the answer exists, keep it
+                check_cancelled()
 
-        answer = (final or {}).get("answer") or "(no answer produced)"
-        claims = [c.model_dump() for c in (final or {}).get("claims", [])]
-        council_findings, council_decisions, council_routing = _council_snapshot(final or {})
-        statistical_evidence = _statistics_snapshot(final or {})
-        predictive_evidence = _predictive_snapshot(final or {})
-        data_quality_report = _quality_snapshot(final or {})
-        store.update(
-            run_id, status="done", finished_at=time.time(), answer=answer, claims=claims,
-            dag={t["id"]: t for t in _tasks_snapshot((final or {}).get("dag", {}))},
-            council_findings=council_findings,
-            council_decisions=council_decisions,
-            council_routing=council_routing,
-            statistical_evidence=statistical_evidence,
-            predictive_evidence=predictive_evidence,
-            data_quality_report=data_quality_report,
-        )
-        publish({
-            "type": "answer",
-            "answer": answer,
-            "claims": claims,
-            "council_findings": council_findings,
-            "council_decisions": council_decisions,
-            "council_routing": council_routing,
-            "statistical_evidence": statistical_evidence,
-            "predictive_evidence": predictive_evidence,
-            "data_quality_report": data_quality_report,
-        })
+        finish("done", final.get("answer") or "(no answer produced)")
         publish({"type": "status", "status": "done"})
+    except RunCancelled:
+        finish("cancelled", _stopped_answer("Stopped before the analysis finished.", final))
+        publish({"type": "status", "status": "cancelled"})
     except Exception as e:  # a crashed run must still tell the client it died
-        store.update(run_id, status="error", finished_at=time.time(), answer=f"run crashed: {e}")
+        finish("error", _stopped_answer(f"run crashed: {e}", final))
         publish({"type": "status", "status": "error",
                  "detail": f"{e}\n{traceback.format_exc()[-1500:]}"})
     finally:

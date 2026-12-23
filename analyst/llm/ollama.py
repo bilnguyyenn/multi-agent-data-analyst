@@ -25,7 +25,28 @@ class OllamaClient:
 
     def complete(self, *, role: str, system: str, user: str) -> LLMResponse:
         model = self.routing.model_for(role, "local")
-        resp = httpx.post(
+        try:
+            resp = self._post(model, system, user)
+        except httpx.ConnectError as exc:
+            raise RuntimeError(
+                f"Ollama is not running at {self.base_url}. Start it with `ollama serve`, "
+                "or choose another provider with ANALYST_LLM_PROVIDER."
+            ) from exc
+        if resp.status_code == 404:
+            raise RuntimeError(
+                f"Ollama has no model {model!r}. Get it with `ollama pull {model}`."
+            )
+        resp.raise_for_status()
+        data = resp.json()
+        return LLMResponse(
+            text=data["message"]["content"],
+            model=model,
+            input_tokens=data.get("prompt_eval_count", 0),
+            output_tokens=data.get("eval_count", 0),
+        )
+
+    def _post(self, model: str, system: str, user: str) -> httpx.Response:
+        return httpx.post(
             f"{self.base_url}/api/chat",
             json={
                 "model": model,
@@ -43,12 +64,4 @@ class OllamaClient:
                 },
             },
             timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        return LLMResponse(
-            text=data["message"]["content"],
-            model=model,
-            input_tokens=data.get("prompt_eval_count", 0),
-            output_tokens=data.get("eval_count", 0),
         )

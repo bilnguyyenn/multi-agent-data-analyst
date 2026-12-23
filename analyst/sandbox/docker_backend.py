@@ -6,9 +6,11 @@ Every flag maps to a threat (ARCHITECTURE.md §4 table):
   --read-only + --tmpfs /tmp      filesystem damage, persistence
   -v dataset:/data:ro             source data mutation
   --cpus/--memory/--pids-limit    resource exhaustion, fork bombs
+  --ulimit fsize                  one runaway file filling the host disk via /out
   --user 65534 --cap-drop ALL     privilege escalation
   --security-opt no-new-privileges
   wall-clock kill                 infinite loops
+  timeout inside the container    infinite loops that outlive a crashed server
 
 The image (docker/sandbox.Dockerfile) preinstalls pandas/duckdb/scipy/statsmodels so
 per-run cost is container START (~100-300ms), not pip install.
@@ -27,9 +29,13 @@ import uuid
 from pathlib import Path
 
 from analyst.graph.state import ExecutionOutcome
-from analyst.sandbox.runner import collect_result, write_deps
+from analyst.sandbox.runner import collect_result, run_bounded, write_deps
 
 IMAGE = "analyst-sandbox:latest"
+MAX_FILE_BYTES = 64 * 1024 * 1024
+# The runner enforces the real limit. This margin keeps the container's own limit
+# from firing first, so a normal timeout is still reported as a timeout.
+ORPHAN_GRACE_S = 10
 
 
 class DockerRunner:
@@ -63,6 +69,14 @@ class DockerRunner:
                 f"Sandbox image {self.image!r} not built yet. Run:\n"
                 "  docker build -t analyst-sandbox:latest -f docker/sandbox.Dockerfile ."
             )
+
+    @staticmethod
+    def _kill_container(name: str) -> None:
+        """Killing the docker CLIENT does not stop the container; the daemon owns it."""
+        try:
+            subprocess.run(["docker", "kill", name], capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # daemon gone or hung: nothing further can be done from here
 
     @staticmethod
     def _exec_base() -> Path:
@@ -108,36 +122,31 @@ class DockerRunner:
                 "-e", "DATA_DIR=/data",  # same env contract as the dev backend
                 "-e", "DEPS_DIR=/deps",
                 "--cpus", "1", "--memory", "1g", "--pids-limit", "128",
+                "--ulimit", f"fsize={MAX_FILE_BYTES}:{MAX_FILE_BYTES}",
                 "--user", "65534:65534",
                 "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges",
                 self.image,
+                "timeout", "--signal=KILL", str(timeout_s + ORPHAN_GRACE_S),
                 "python", "/sandbox/code.py",
             ]
             start = time.monotonic()
-            try:
-                proc = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=timeout_s
-                )
-            except subprocess.TimeoutExpired as e:
-                subprocess.run(["docker", "kill", name], capture_output=True)
-                return ExecutionOutcome(
-                    status="timeout",
-                    stdout=(e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""),
-                    stderr=f"[sandbox] killed after {timeout_s}s wall clock",
-                    duration_s=time.monotonic() - start,
-                )
+            returncode, stdout, stderr = run_bounded(
+                cmd, timeout_s, on_abandon=lambda: self._kill_container(name)
+            )
             duration = time.monotonic() - start
-            if proc.returncode == 137:  # SIGKILL: cgroup OOM or external kill
+            if returncode is None:
                 return ExecutionOutcome(
-                    status="oom_or_killed",
-                    stdout=proc.stdout, stderr=proc.stderr, duration_s=duration,
+                    status="timeout", stdout=stdout,
+                    stderr=f"[sandbox] killed after {timeout_s}s wall clock",
+                    duration_s=duration,
                 )
-            if proc.returncode != 0:
+            if returncode != 0:
+                # 137 = SIGKILL: cgroup OOM or external kill
                 return ExecutionOutcome(
-                    status="error",
-                    stdout=proc.stdout, stderr=proc.stderr, duration_s=duration,
+                    status="oom_or_killed" if returncode == 137 else "error",
+                    stdout=stdout, stderr=stderr, duration_s=duration,
                 )
-            return collect_result(out_dir, proc.stdout, proc.stderr, duration)
+            return collect_result(out_dir, stdout, stderr, duration)
         finally:
             shutil.rmtree(td, ignore_errors=True)

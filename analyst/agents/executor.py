@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 from analyst.agents import prompts
 from analyst.graph.state import Artifact, DatasetManifest, ExecutionOutcome, TaskSpec
 from analyst.llm.client import LLMClient
-from analyst.llm.parsing import ModelOutputError, extract_code
+from analyst.llm.parsing import ModelOutputError, clip, extract_code
 from analyst.sandbox.runner import SandboxRunner
 
 DEP_RESULT_MAX_CHARS = 1500  # inlined dependency results are summaries, not dumps
@@ -37,6 +38,15 @@ CODE_PREAMBLE = (
 )
 
 
+def has_content(result: Any) -> bool:
+    """False for null, empty containers, and objects whose every value is empty."""
+    if isinstance(result, dict):
+        return any(has_content(value) for value in result.values())
+    if isinstance(result, (list, str)):
+        return bool(result)
+    return result is not None
+
+
 def run_task(
     llm: LLMClient,
     sandbox: SandboxRunner,
@@ -49,7 +59,7 @@ def run_task(
     if dep_artifacts:
         lines = []
         for tid, art in dep_artifacts.items():
-            payload = json.dumps(art.outcome.result)[:DEP_RESULT_MAX_CHARS]
+            payload = clip(json.dumps(art.outcome.result), DEP_RESULT_MAX_CHARS)
             lines.append(f"- {tid}: {payload}")
         deps_section = prompts.EXECUTOR_DEPS.format(deps="\n".join(lines))
 
@@ -81,6 +91,14 @@ def run_task(
             timeout_s=timeout_s,
             deps={tid: art.outcome.result for tid, art in dep_artifacts.items()},
         )
+        if outcome.status == "ok" and not has_content(outcome.result):
+            # Ran cleanly but produced nothing to report: retry it like any other
+            # contract violation instead of passing an empty answer downstream.
+            outcome = outcome.model_copy(update={
+                "status": "contract_violation",
+                "stderr": outcome.stderr + "\n[contract] result.json holds no answer or data; "
+                          'write {"answer": "<sentence>", "data": <numbers>}',
+            })
 
     return Artifact(
         task_id=task.id,
